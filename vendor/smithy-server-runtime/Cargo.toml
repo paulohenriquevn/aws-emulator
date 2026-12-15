@@ -13,7 +13,7 @@ axum = "0.7"
 http = "1"
 http-body-util = "0.1"
 aws-smithy-runtime-api = "1"
-aws-smithy-types = "1"
+aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
 bytes = "1"
 emulator-server = { path = "../server", package = "aws-emulator-server", version = "*" }
 emulator-telemetry = { path = "../emulator-telemetry", package = "aws-emulator-emulator-telemetry", version = "*" }

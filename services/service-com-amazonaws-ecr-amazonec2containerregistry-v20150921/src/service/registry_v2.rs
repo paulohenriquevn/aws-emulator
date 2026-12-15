@@ -822,7 +822,7 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
             .as_deref()
             .map_or(REGISTRY_JSON_CONTENT_TYPE, honoured_media_type);
         content_response(
-            document.as_bytes(),
+            &::bytes::Bytes::from(document),
             content_type,
             &served_digest,
             req.method() == "GET",
@@ -979,13 +979,13 @@ fn version_check() -> RtResponse {
 /// answer — the same headers, including the length of the content — without transferring
 /// it.
 fn content_response(
-    content: &[u8],
+    content: &::bytes::Bytes,
     content_type: &str,
     digest: &str,
     with_body: bool,
 ) -> RtResponse {
     let body = if with_body {
-        SdkBody::from(content.to_vec())
+        SdkBody::from(content.clone())
     } else {
         SdkBody::empty()
     };

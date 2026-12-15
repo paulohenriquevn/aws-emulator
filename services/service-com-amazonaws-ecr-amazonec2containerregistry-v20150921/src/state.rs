@@ -478,7 +478,9 @@ pub struct LayerBlob {
     ///
     /// Empty for a DESCRIPTOR read out of a manifest document, which carries a digest, a
     /// size and a media type and none of the content they describe.
-    pub content: Vec<u8>,
+    ///
+    /// Reference counted, so a download is answered without copying the layer.
+    pub content: ::bytes::Bytes,
 }
 
 /// How many levels of manifest list [`Repo::refresh_image_sizes`] resolves when it
@@ -2272,7 +2274,7 @@ impl Repo {
                         size: blob.size,
                         media_type: blob.media_type.clone(),
                         filesystem: blob.filesystem.clone(),
-                        content: Vec::new(),
+                        content: ::bytes::Bytes::new(),
                     },
                 )
             })
@@ -4106,7 +4108,7 @@ pub fn manifest_layer_descriptors(manifest: &str) -> Vec<LayerBlob> {
                 size: None,
                 media_type: None,
                 filesystem: LayerFilesystem::default(),
-                content: Vec::new(),
+                content: ::bytes::Bytes::new(),
             })
         }));
     }
@@ -4125,7 +4127,7 @@ fn blob_descriptor(descriptor: &serde_json::Value) -> Option<LayerBlob> {
         // A descriptor carries no blob content: the bytes, and what reading them
         // identified, live on the repository's own record of the blob.
         filesystem: LayerFilesystem::default(),
-        content: Vec::new(),
+        content: ::bytes::Bytes::new(),
     })
 }
 
