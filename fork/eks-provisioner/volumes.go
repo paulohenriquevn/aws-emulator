@@ -38,6 +38,11 @@ type volume struct {
 	Bytes  int64
 	Node   string
 	Device string
+	// SnapshotID is the snapshot the volume was created from, if any.
+	SnapshotID string
+	// Root says the volume is the root volume of an instance, whose data is the node
+	// container's own file system and not in a file here.
+	Root bool
 }
 
 // deviceHost is what the host and the node containers hold.
@@ -50,6 +55,10 @@ type deviceHost interface {
 	nodeDevices(ctx context.Context, node string) (map[string]string, error)
 	addNodeDevice(ctx context.Context, node, path, loop string) error
 	removeNodeDevice(ctx context.Context, node, path string) error
+	// freeze holds the writes of the file system a node mounts from a loop device until the
+	// returned function is called, which fails when the writes were let go before that. A
+	// loop device that is not mounted needs no hold.
+	freeze(ctx context.Context, node, loop string) (thaw func() error, err error)
 }
 
 const volumeFileSuffix = ".img"
@@ -141,6 +150,9 @@ func attachVolume(ctx context.Context, host deviceHost, dir string, volume volum
 	}
 	taken := len(loops[file]) == 0
 	if taken {
+		if _, err := os.Stat(file); err != nil && volume.SnapshotID != "" {
+			return fmt.Errorf("volume %s: the data of its snapshot %s is not here", volume.ID, volume.SnapshotID)
+		}
 		if err := createSparse(file, volume.Bytes); err != nil {
 			return err
 		}
@@ -187,7 +199,7 @@ func deleteUnknownFiles(dir string, known map[string]bool) error {
 	}
 	for _, entry := range entries {
 		path := filepath.Join(dir, entry.Name())
-		if known[path] || !strings.HasSuffix(path, volumeFileSuffix) {
+		if known[path] || !strings.HasSuffix(path, volumeFileSuffix) && !strings.HasSuffix(path, partialSuffix) {
 			continue
 		}
 		if err := os.Remove(path); err != nil {
@@ -230,15 +242,22 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 			volumes = append(volumes, attachmentOf(described, byInstance))
 		}
 	}
-	return reconcileVolumes(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region), volumes, nodes)
+	// After the volumes, so the snapshot of a volume just listed is in the list.
+	snapshots, err := p.snapshots(ctx, region)
+	if err != nil {
+		return err
+	}
+	return reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
+		filepath.Join(p.stateDir, "snapshots", region), volumes, snapshots, nodes)
 }
 
 // attachmentOf reads a volume and the node it is attached to. The root volume of an instance
 // is the node container's own file system, so it gets no device.
 func attachmentOf(described ec2types.Volume, byInstance map[string]string) volume {
-	out := volume{ID: aws.ToString(described.VolumeId), Bytes: int64(aws.ToInt32(described.Size)) << 30}
+	out := volume{ID: aws.ToString(described.VolumeId), Bytes: int64(aws.ToInt32(described.Size)) << 30, SnapshotID: aws.ToString(described.SnapshotId)}
 	for _, attachment := range described.Attachments {
 		if aws.ToBool(attachment.DeleteOnTermination) {
+			out.Root = true
 			continue
 		}
 		switch attachment.State {

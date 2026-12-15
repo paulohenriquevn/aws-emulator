@@ -6,6 +6,8 @@
 # An attached volume is a loop device of the host's kernel, which every cluster on the host
 # shares, so each step ends by counting the ones this provisioner holds.
 EBS_CSI_CHART_VERSION=2.70.0
+# The release of the csi-snapshotter that chart runs.
+SNAPSHOTTER_VERSION=8.7.1
 VOLUMES=$WORK/provisioner/volumes
 all_loops() { "${AS_ROOT[@]}" losetup --list --noheadings --raw --output NAME,BACK-FILE | sort; }
 our_loops() { all_loops | grep -F "$VOLUMES/" || true; }
@@ -24,9 +26,18 @@ CSI_ROLE=$(aws iam create-role --role-name "$CLUSTER-ebs-csi" --query Role.Arn -
 # The emulator enforces the role: without these the driver's health check answers 403.
 CSI_ACTIONS='["ec2:DescribeAvailabilityZones","ec2:DescribeInstances","ec2:DescribeInstanceTypes","ec2:DescribeVolumes",
   "ec2:DescribeVolumeStatus","ec2:DescribeVolumesModifications","ec2:DescribeSnapshots","ec2:DescribeTags","ec2:CreateTags",
-  "ec2:CreateVolume","ec2:DeleteVolume","ec2:AttachVolume","ec2:DetachVolume","ec2:ModifyVolume"]'
+  "ec2:CreateVolume","ec2:DeleteVolume","ec2:AttachVolume","ec2:DetachVolume","ec2:ModifyVolume",
+  "ec2:CreateSnapshot","ec2:DeleteSnapshot"]'
 aws iam put-role-policy --role-name "$CLUSTER-ebs-csi" --policy-name ebs-csi --policy-document \
   "$(jq -cn --argjson actions "$CSI_ACTIONS" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:$actions,Resource:"*"}]}')"
+# The driver's chart adds its snapshotter only to a cluster that has the snapshot CRDs.
+SNAPSHOTTER=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v$SNAPSHOTTER_VERSION
+for crd in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
+  kubectl apply -f "$SNAPSHOTTER/client/config/crd/snapshot.storage.k8s.io_$crd.yaml" >>"$LOG"
+done
+for manifest in rbac-snapshot-controller setup-snapshot-controller; do
+  kubectl apply -f "$SNAPSHOTTER/deploy/kubernetes/snapshot-controller/$manifest.yaml" >>"$LOG"
+done
 helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
   --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
   --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
@@ -59,10 +70,11 @@ spec:
   resources: {requests: {storage: 1Gi}}
 VOLUME
 volume_pod() {
+  local pod=${1:-writer} claim=${2:-data}
   kubectl apply -f - >>"$LOG" <<POD
 apiVersion: v1
 kind: Pod
-metadata: {name: writer, namespace: ebs}
+metadata: {name: $pod, namespace: ebs}
 spec:
   terminationGracePeriodSeconds: 1
   containers:
@@ -70,11 +82,11 @@ spec:
     image: $AWS_CLI_IMAGE
     command: [sleep, infinity]
     volumeMounts: [{name: data, mountPath: /data}]
-  volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]
+  volumes: [{name: data, persistentVolumeClaim: {claimName: $claim}}]
 POD
-  kubectl -n ebs wait pod writer --for=condition=Ready --timeout=240s >>"$LOG" 2>&1 || {
-    kubectl -n ebs describe pod writer
-    kubectl -n ebs describe pvc data
+  kubectl -n ebs wait pod "$pod" --for=condition=Ready --timeout=240s >>"$LOG" 2>&1 || {
+    kubectl -n ebs describe pod "$pod"
+    kubectl -n ebs describe pvc "$claim"
     kubectl get volumeattachments -o yaml | tail -n 40
     kubectl -n kube-system logs -l app=ebs-csi-controller -c ebs-plugin --tail 40 || true
     kubectl -n kube-system logs -l app=ebs-csi-node -c ebs-plugin --tail 40 || true
@@ -131,6 +143,10 @@ wait_for 60 volume_attachments_are 0 || fail "the volume was not detached after 
 volume_pod
 marker_is_back || fail "the data did not survive the node's death"
 say "the data survives the node's death"
+
+# shellcheck source=fork/eks-provisioner/e2e-snapshots.sh
+. "$(cd "$(dirname "$0")" && pwd)/e2e-snapshots.sh"
+
 kubectl delete namespace ebs --wait --timeout=180s >>"$LOG"
 wait_for 60 loops_are 0 || fail "a loop device outlived the claim: $(our_loops)"
 

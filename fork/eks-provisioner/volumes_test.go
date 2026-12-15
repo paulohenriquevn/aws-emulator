@@ -18,6 +18,9 @@ type fakeHost struct {
 	loops     map[string]string            // loop device -> backing file
 	nodes     map[string]map[string]string // node container -> device path -> loop device
 	failNode  error
+	failThaw  error
+	freezes   int
+	frozen    int
 	attaches  int
 	nextMinor int
 }
@@ -70,6 +73,12 @@ func (h *fakeHost) addNodeDevice(_ context.Context, node, path, loop string) err
 func (h *fakeHost) removeNodeDevice(_ context.Context, node, path string) error {
 	delete(h.nodes[node], path)
 	return nil
+}
+
+func (h *fakeHost) freeze(context.Context, string, string) (func() error, error) {
+	h.freezes++
+	h.frozen++
+	return func() error { h.frozen--; return h.failThaw }, nil
 }
 
 func attached(node string) volume {
