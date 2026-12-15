@@ -546,11 +546,8 @@ impl VolumeRecord {
     /// "Any Amazon Web Services Marketplace product codes from the snapshot are
     /// propagated to the volume" (`CreateVolume`) — a volume's product codes are the ones
     /// the snapshot it was restored from carries, so a volume created empty has none.
-    /// Every volume this emulator stores IS created empty: it holds no snapshots (every
-    /// EBS snapshot operation is still a stub, and `CreateVolume` refuses any `SnapshotId`
-    /// through [`unresolvable_snapshot_id`]), so no record has a source snapshot and there
-    /// is nothing to propagate. This is the one place that derivation lives: when a
-    /// snapshot store lands, look the record's own `SnapshotId` up here.
+    /// No snapshot this emulator stores carries a product code, so a volume restored from
+    /// one has none either.
     pub fn product_codes(&self) -> Vec<ProductCode> {
         Vec::new()
     }

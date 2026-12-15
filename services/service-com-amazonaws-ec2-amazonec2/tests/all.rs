@@ -765,6 +765,9 @@ mod delete_vpn_connection;
 // insert their two lines, and these two lost three serialized squash merges at the tail.
 #[path = "all/create_snapshots.rs"]
 mod create_snapshots;
+// fork: what `CreateVolume` restores from a snapshot.
+#[path = "all/volume_from_snapshot.rs"]
+mod volume_from_snapshot;
 // What `CreateSnapshot` makes of one volume, and the refusals that store nothing. Declared
 // here for the reason the suite above gives: the head and the tail of this list are where
 #[path = "all/create_snapshot.rs"]
