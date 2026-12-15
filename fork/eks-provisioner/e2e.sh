@@ -18,11 +18,14 @@
 #   5. an image copied into the emulator's ECR runs in a pod that names it at the emulator's
 #      address and has no imagePullSecret: the node trusts the emulator's CA for the
 #      registry and its kubelet gets the registry's token from the provisioner;
-#   6. a principal with no access entry is refused, and deleting the cluster deletes its
+#   6. the unmodified EBS CSI driver provisions, attaches and mounts a volume, and no loop
+#      device outlives a detach, a killed provisioner, a dead node or a failed attach
+#      (e2e-volumes.sh);
+#   7. a principal with no access entry is refused, and deleting the cluster deletes its
 #      kind cluster.
 #
 # Usage: fork/eks-provisioner/e2e.sh <emulator-binary> <provisioner-binary>
-# Needs docker, kind, kubectl, aws (CLI v2), curl and jq. It touches only the kind cluster
+# Needs docker, kind, kubectl, helm, aws (CLI v2), curl, jq, losetup, and root or sudo. It touches only the kind cluster
 # and the Docker network it creates, so it runs beside another emulator and provisioner
 # on the same host: set E2E_PORT and E2E_WEBHOOK_PORT to ports they do not use.
 set -euo pipefail
@@ -69,7 +72,7 @@ fail() {
 wait_for() { local tries=$1; shift; for _ in $(seq "$tries"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 
 cleanup() {
-  [[ -n ${PROVISIONER_PID:-} ]] && kill "$PROVISIONER_PID" 2>/dev/null || true
+  [[ -n ${PROVISIONER_PID:-} ]] && stop_provisioner -TERM
   kind get clusters 2>/dev/null | grep -qx "eks-$REGION-$CLUSTER" && { kind delete cluster --name "eks-$REGION-$CLUSTER" >>"$LOG" 2>&1 || true; }
   [[ -n ${EMU_PID:-} ]] && kill "$EMU_PID" 2>/dev/null || true
   if [[ -n ${VPC:-} ]]; then
@@ -95,8 +98,20 @@ wait_for 30 curl -sf --cacert "$EMU_DIR/ca.pem" "$AWS_ENDPOINT_URL/__admin/healt
 export AWS_CA_BUNDLE=$EMU_DIR/ca.pem AWS_SHARED_CREDENTIALS_FILE=$EMU_DIR/emulator_credentials AWS_CONFIG_FILE=$EMU_DIR/config
 export AWS_REGION=$REGION AWS_DEFAULT_REGION=$REGION AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
 
-"$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >"$WORK/provisioner.log" 2>&1 &
-PROVISIONER_PID=$!
+# An attached volume is a loop device, which takes root.
+AS_ROOT=()
+[[ $(id -u) == 0 ]] || AS_ROOT=(sudo -n)
+start_provisioner() {
+  # Each variable by name: the runner's sudo (sudo-rs) ignores -E.
+  local environment
+  mapfile -t environment < <(env | grep -E '^(AWS_[A-Z_]+|POD_IDENTITY_WEBHOOK_IMAGE|HOME|PATH|SSL_CERT_FILE)=')
+  "${AS_ROOT[@]}" env "${environment[@]}" "$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >>"$WORK/provisioner.log" 2>&1 &
+  PROVISIONER_PID=$!
+  sleep 3
+  kill -0 "$PROVISIONER_PID" 2>/dev/null || "${AS_ROOT[@]}" kill -0 "$PROVISIONER_PID" 2>/dev/null || fail "the provisioner stopped as it started; see $WORK/provisioner.log"
+}
+stop_provisioner() { "${AS_ROOT[@]}" pkill "$1" -f "^$PROVISIONER --regions" || true; }
+start_provisioner
 say "emulator at $AWS_ENDPOINT_URL, provisioner pid $PROVISIONER_PID"
 
 # --- 2. The cluster, as Terraform creates it -----------------------------------------------
@@ -222,7 +237,11 @@ expected=$(docker run --rm "$CRANE_IMAGE" version)
 [[ $(kubectl -n pull logs pull-probe) == "$expected" ]] || fail "the pull probe printed $(kubectl -n pull logs pull-probe), not $expected"
 say "a pod with no imagePullSecret runs $REGISTRY/e2e/pull-probe:e2e"
 
-# --- 6. Access entries decide, and deletion tears down -------------------------------------
+# --- 6. EBS volumes ------------------------------------------------------------------------
+# shellcheck source=fork/eks-provisioner/e2e-volumes.sh
+. "$(cd "$(dirname "$0")" && pwd)/e2e-volumes.sh"
+
+# --- 7. Access entries decide, and deletion tears down -------------------------------------
 OUTSIDER=$(aws iam create-role --role-name outsider --assume-role-policy-document \
   "$(jq -cn '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:"arn:aws:iam::000000000000:root"},Action:"sts:AssumeRole"}]}')" --query Role.Arn --output text)
 read -r key secret session < <(aws sts assume-role --role-arn "$OUTSIDER" --role-session-name e2e \
@@ -249,4 +268,6 @@ aws eks delete-cluster --name "$CLUSTER" >>"$LOG"
 aws eks wait cluster-deleted --name "$CLUSTER"
 wait_for 60 bash -c "! kind get clusters 2>/dev/null | grep -qx eks-$REGION-$CLUSTER" || fail "the kind cluster outlived the EKS cluster"
 say "deleting the cluster deleted its kind cluster"
+[[ $(all_loops) == "$LOOPS_BEFORE" ]] || fail "the host's loop devices changed: before [$LOOPS_BEFORE], after [$(all_loops)]"
+say "no loop device outlived the cluster"
 say "PASS"
