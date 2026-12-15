@@ -15,7 +15,8 @@ LOOPS_BEFORE=$(all_loops)
 loops_are 0 || fail "loop devices before any volume: $(our_loops)"
 
 # The driver as published, with its IRSA role. Its node plugin reads the node's instance from
-# the Node object, because a node container has no instance metadata service.
+# the Node object, because a node container has no instance metadata service. It is kept off
+# kind's control plane node, which is no instance and which an EKS cluster does not list.
 CSI_ROLE=$(aws iam create-role --role-name "$CLUSTER-ebs-csi" --query Role.Arn --output text --assume-role-policy-document "$(
   jq -cn --arg provider "$PROVIDER" --arg federated "arn:aws:iam::$ACCOUNT:oidc-provider/$PROVIDER" \
     '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{Federated:$federated},Action:"sts:AssumeRoleWithWebIdentity",
@@ -23,6 +24,7 @@ CSI_ROLE=$(aws iam create-role --role-name "$CLUSTER-ebs-csi" --query Role.Arn -
 helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
   --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
   --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
+  --set-json 'node.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}' \
   --set-string "controller.serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$CSI_ROLE" \
   --wait --timeout 6m >>"$LOG" 2>&1 || {
   tail -n 5 "$LOG"
