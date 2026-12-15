@@ -201,7 +201,8 @@ func (p *provisioner) reconcileRegion(ctx context.Context, region string) error 
 		}
 		p.attempt(ctx, region, name, func() error { return p.teardown(ctx, region, name) })
 	}
-	return nil
+	// Last, so the loop devices of a node or a cluster removed above are released in this pass.
+	return p.reconcileRegionVolumes(ctx, region)
 }
 
 // reconcileCluster provisions a cluster's control plane when it has none, and its
