@@ -99,6 +99,8 @@ mod registry_replication_configuration;
 mod registry_resource_reads;
 #[path = "all/registry_scanning_configuration.rs"]
 mod registry_scanning_configuration;
+#[path = "all/registry_v2_proxied_connections.rs"]
+mod registry_v2_proxied_connections;
 #[path = "all/registry_v2_pull.rs"]
 mod registry_v2_pull;
 #[path = "all/registry_v2_push.rs"]
