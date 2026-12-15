@@ -434,6 +434,7 @@ upstream ships the fix.
 | Service | Gap | Upstream |
 |---|---|---|
 | EC2 | Tags on network ACLs | aws/aws-emulator#76 |
+| EC2 | `CreateVolume` restores a completed snapshot, with its size, encryption state and KMS key (`src/ops/create_volume.rs`). The volume's data is not copied | not reported yet |
 | EC2 | Revoking an all-protocols rule that names a port range | aws/aws-emulator#46 |
 | EC2 | `DescribeTags` is implemented over the resources `CreateTags` tags (`src/ops/describe_tags.rs`, `src/state/tag_descriptions.rs`) | not reported yet |
 | ACM | One DNS validation CNAME for a wildcard and its apex | aws/aws-emulator#536 |
