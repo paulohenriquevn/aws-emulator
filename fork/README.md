@@ -210,6 +210,8 @@ Every few seconds it reconciles each Region:
 | A cluster is `CREATING` | Creates a network interface in the cluster's first subnet (`Amazon EKS <cluster>`), and a kind control plane on the VPC's Docker network that signs with the cluster's CA, issues service account tokens as its OIDC issuer and answers at the interface's address on port 6443. Registers the service account key set and the endpoint, which turns the cluster `ACTIVE`. |
 | A node group instance is `running` | Runs a kind node container at the instance's private address, named after its private DNS name, and joins it with the instance's providerID, the node group's labels and taints, and the `eks.amazonaws.com/nodegroup` label. |
 | An instance is gone | Deletes its Node and its container. |
+| An EBS volume is attached to an instance | Backs the volume with a loop device and puts a device file for it in the node's container, under the name `AttachVolume` gave. A detach removes both and keeps the data. |
+| An EBS volume is deleted | Deletes its data. |
 | The cluster is gone | Deletes the kind cluster and the network interface. |
 
 The VPC's Docker network has the VPC's CIDR and hands out container addresses only from the
@@ -304,12 +306,21 @@ Pods reach the emulator at `AWS_ENDPOINT_URL` through their node and the VPC's g
 must be an address the VPC networks route to (on the staging host, `172.29.0.1`, with the
 firewall admitting `10.0.0.0/8`).
 
+A volume's data is a sparse file, `<state-dir>/volumes/<region>/<volume-id>.img`: it takes the
+volume's size only as the volume fills. Loop devices belong to the host's kernel, so each pass
+reads them from the host and releases every one that backs a file of this provisioner and that
+no running node needs. This takes `losetup` and root. The EBS CSI driver needs two settings on
+these clusters: a node affinity that keeps its node plugin off the control-plane node, which is
+no EC2 instance, and `node.metadataSources=kubernetes`, because a pod reaches no instance
+metadata.
+
 `fork/eks-provisioner/e2e.sh <emulator> <provisioner>` creates a cluster and a node group with
 the AWS CLI, waits for them to turn `ACTIVE`, lists the instances as Ready nodes with a
 kubeconfig from `aws eks update-kubeconfig`, runs `aws sts get-caller-identity` in a pod whose
 service account names an IRSA role and that sets no AWS variable, copies an image into the
 emulator's ECR with crane and runs it in a pod with no `imagePullSecret`, checks a role with no access
-entry is refused, and deletes everything. A provisioner tears down only the kind clusters it
+entry is refused, mounts a volume through the EBS CSI driver and checks that no loop device is left
+behind, and deletes everything. A provisioner tears down only the kind clusters it
 keeps a state directory for, so the script runs beside another emulator and provisioner on the
 same host with `E2E_PORT` and `E2E_WEBHOOK_PORT` set to free ports.
 
@@ -329,6 +340,10 @@ Limits:
 - Pods take addresses from `100.64.0.0/16`, not from the VPC: kind's CNI is not the Amazon
   VPC CNI. A pod's traffic leaves its node from the instance's address.
 - Clusters are created one after another; each takes about a minute.
+- `ModifyVolume` does not grow an attached volume's device, and a volume created from a snapshot
+  starts empty.
+- The provisioner deletes the data of a volume the emulator no longer lists, so volumes do not
+  outlive an emulator that restarts without its state.
 
 ## IAM on every service
 
