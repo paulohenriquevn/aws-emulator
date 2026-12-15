@@ -10,7 +10,7 @@ VOLUMES=$WORK/provisioner/volumes
 all_loops() { "${AS_ROOT[@]}" losetup --list --noheadings --raw --output NAME,BACK-FILE | sort; }
 our_loops() { all_loops | grep -F "$VOLUMES/" || true; }
 loops_are() { [[ $(our_loops | grep -c .) == "$1" ]]; }
-volume_attachments_are() { [[ $(kubectl get volumeattachments -o name | grep -c .) == "$1" ]]; }
+volume_attachments_are() { local list; list=$(kubectl get volumeattachments -o name) && [[ $(grep -c . <<<"$list") == "$1" ]]; }
 LOOPS_BEFORE=$(all_loops)
 loops_are 0 || fail "loop devices before any volume: $(our_loops)"
 
@@ -100,12 +100,16 @@ marker_is_back || fail "the data did not survive a detach and an attach"
 say "a detach releases the loop device, and the next attach finds the data"
 
 # The provisioner is killed while the volume is attached, and the volume is detached meanwhile.
+# kubectl's token is checked by the provisioner's webhook, so the cluster's own admin asks.
+as_cluster_admin() { docker exec "eks-$REGION-$CLUSTER-control-plane" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+nothing_is_attached() { local left; left=$(as_cluster_admin get volumeattachments -o name) && [[ -z $left ]]; }
 stop_provisioner -KILL
-kubectl -n ebs delete pod writer --wait >>"$LOG"
-wait_for 60 volume_attachments_are 0 || fail "the volume was not detached while the provisioner was down"
+as_cluster_admin -n ebs delete pod writer --wait >>"$LOG"
+wait_for 60 nothing_is_attached || fail "the volume was not detached while the provisioner was down"
 loops_are 1 || fail "the check needs a loop device left behind, and there are [$(our_loops)]"
 start_provisioner
 wait_for 30 loops_are 0 || fail "a restarted provisioner left a loop device: $(our_loops)"
+wait_for 60 kubectl get namespace ebs || fail "the restarted provisioner does not authenticate kubectl"
 volume_pod
 marker_is_back || fail "the data did not survive the provisioner's restart"
 say "a provisioner that was killed releases what it left behind"
