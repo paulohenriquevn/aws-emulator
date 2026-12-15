@@ -343,7 +343,7 @@ impl MultiServiceRouter {
     fn select_service(
         &self,
         parts: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<&dyn Service, Box<http::Response<bytes::Bytes>>> {
         let claimants: Vec<&dyn Service> = self
             .services
@@ -695,7 +695,8 @@ fn buffered_bytes(mut body: aws_smithy_types::body::SdkBody) -> bytes::Bytes {
     }
     // A buffered body is ready on its first poll, so nothing ever has to wake this one.
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match std::pin::pin!(body.frame()).poll(&mut cx) {
+    let first = std::pin::Pin::new(&mut body.frame()).poll(&mut cx);
+    match first {
         std::task::Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
         _ => bytes::Bytes::new(),
     }
