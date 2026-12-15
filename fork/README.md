@@ -212,6 +212,8 @@ Every few seconds it reconciles each Region:
 | An instance is gone | Deletes its Node and its container. |
 | An EBS volume is attached to an instance | Backs the volume with a loop device and puts a device file for it in the node's container, under the name `AttachVolume` gave. A detach removes both and keeps the data. |
 | An EBS volume is deleted | Deletes its data. |
+| A snapshot of an EBS volume is created | Copies the volume's data to `<state-dir>/snapshots/<region>/<snapshot-id>.img`. A volume created from the snapshot starts with that copy. |
+| A snapshot is deleted | Deletes its copy. Volumes created from it keep their data. |
 | The cluster is gone | Deletes the kind cluster and the network interface. |
 
 The VPC's Docker network has the VPC's CIDR and hands out container addresses only from the
@@ -314,13 +316,20 @@ these clusters: a node affinity that keeps its node plugin off the control-plane
 no EC2 instance, and `node.metadataSources=kubernetes`, because a pod reaches no instance
 metadata.
 
+A snapshot differs from one on AWS in two ways. It holds the volume as the provisioner's next
+pass finds it, not as it was when `CreateSnapshot` answered, and the emulator reports it
+`completed` whether or not the copy is done: a script that changes the data afterwards waits
+for the snapshot's file first. And the mounted file system is frozen while it is copied
+(`fsfreeze`, for at most 120 seconds), so its writers wait and the copy is cleaner than the
+crash-consistent snapshot EBS takes. A volume with no file system mounted is copied as it is.
+
 `fork/eks-provisioner/e2e.sh <emulator> <provisioner>` creates a cluster and a node group with
 the AWS CLI, waits for them to turn `ACTIVE`, lists the instances as Ready nodes with a
 kubeconfig from `aws eks update-kubeconfig`, runs `aws sts get-caller-identity` in a pod whose
 service account names an IRSA role and that sets no AWS variable, copies an image into the
 emulator's ECR with crane and runs it in a pod with no `imagePullSecret`, checks a role with no access
-entry is refused, mounts a volume through the EBS CSI driver and checks that no loop device is left
-behind, and deletes everything. A provisioner tears down only the kind clusters it
+entry is refused, mounts a volume through the EBS CSI driver, restores it from a
+`VolumeSnapshot` and checks that no loop device is left behind, and deletes everything. A provisioner tears down only the kind clusters it
 keeps a state directory for, so the script runs beside another emulator and provisioner on the
 same host with `E2E_PORT` and `E2E_WEBHOOK_PORT` set to free ports.
 
@@ -340,8 +349,9 @@ Limits:
 - Pods take addresses from `100.64.0.0/16`, not from the VPC: kind's CNI is not the Amazon
   VPC CNI. A pod's traffic leaves its node from the instance's address.
 - Clusters are created one after another; each takes about a minute.
-- `ModifyVolume` does not grow an attached volume's device, and a volume created from a snapshot
-  starts empty.
+- `ModifyVolume` does not grow an attached volume's device.
+- A snapshot of an instance's root volume and a copy made by `CopySnapshot` have no data, and a
+  volume created from one is not attached: the provisioner logs the snapshot it lacks.
 - The provisioner deletes the data of a volume the emulator no longer lists, so volumes do not
   outlive an emulator that restarts without its state.
 
