@@ -414,7 +414,7 @@ fn import_through_cache_rule(
             size: i64::try_from(config.len()).ok(),
             media_type: Some(OCI_IMAGE_CONFIG_MEDIA_TYPE.to_string()),
             filesystem: LayerFilesystem::default(),
-            content: config.into_bytes(),
+            content: config.into_bytes().into(),
         },
     );
     repository.images.entry(digest.clone()).or_insert_with(|| {
@@ -747,7 +747,7 @@ mod tests {
                     size: None,
                     media_type: None,
                     filesystem: LayerFilesystem::default(),
-                    content: Vec::new(),
+                    content: ::bytes::Bytes::new(),
                 },
             );
         }

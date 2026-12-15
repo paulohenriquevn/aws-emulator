@@ -92,7 +92,7 @@ impl Repo {
                 size: Some(size),
                 media_type: None,
                 filesystem,
-                content,
+                content: content.into(),
             },
         );
         Ok(BlobRegistration::Registered)
