@@ -196,7 +196,7 @@ impl MultiServiceRouter {
         // `Action` form field, not the headers), and so does the matched
         // operation's `run`. Reusing one request for both guarantees routing and
         // deserialization see identical bytes.
-        let mut rt_req = runtime_api_request_from_parts(&parts, _body.to_vec());
+        let mut rt_req = runtime_api_request_from_parts(&parts, _body.clone());
 
         // A virtual-hosted request names its bucket in the host, but the operations are
         // modeled path-style, so the bucket moves into the path here, before anything routes
@@ -343,7 +343,7 @@ impl MultiServiceRouter {
     fn select_service(
         &self,
         parts: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<&dyn Service, Box<http::Response<bytes::Bytes>>> {
         let claimants: Vec<&dyn Service> = self
             .services
@@ -363,7 +363,7 @@ impl MultiServiceRouter {
                 // lookup needs the body (a query protocol routes by its `Action`
                 // form field). It is not `aws-chunked`-decoded first; no protocol
                 // reads its routing key from a chunked body.
-                let probe = runtime_api_request_from_parts(parts, body.to_vec());
+                let probe = runtime_api_request_from_parts(parts, body.clone());
                 let modeling: Vec<&dyn Service> = several
                     .iter()
                     .copied()
@@ -617,7 +617,7 @@ fn invalid_virtual_hosted_address_response() -> http::Response<bytes::Bytes> {
     response
 }
 
-fn runtime_api_request_from_parts(parts: &http::request::Parts, body: Vec<u8>) -> RtRequest {
+fn runtime_api_request_from_parts(parts: &http::request::Parts, body: bytes::Bytes) -> RtRequest {
     let mut req = RtRequest::new(aws_smithy_types::body::SdkBody::from(body));
     let uri_str = parts.uri.to_string();
     req.set_uri(uri_str.as_str()).expect("valid URI");
@@ -674,14 +674,32 @@ fn http_response_from_runtime_api(resp: RtResponse) -> http::Response<bytes::Byt
         }
         builder = builder.header(name, value);
     }
-    let body_bytes = resp
-        .into_body()
-        .bytes()
-        .map(|b| b.to_vec())
-        .unwrap_or_default();
     builder
-        .body(bytes::Bytes::from(body_bytes))
+        .body(buffered_bytes(resp.into_body()))
         .expect("valid status and headers")
+}
+
+/// fork: the bytes of a buffered body, without copying them. A response can be an image layer
+/// or an S3 object of hundreds of MB, and copying it here holds a runtime thread, with every
+/// connection that thread serves, until the copy ends. A streaming body answers the contents
+/// it exposes, if any, as it always did.
+fn buffered_bytes(mut body: aws_smithy_types::body::SdkBody) -> bytes::Bytes {
+    use http_body_util::BodyExt as _;
+    use std::future::Future as _;
+
+    if body.bytes().is_none() || body.is_streaming() {
+        return body
+            .bytes()
+            .map(bytes::Bytes::copy_from_slice)
+            .unwrap_or_default();
+    }
+    // A buffered body is ready on its first poll, so nothing ever has to wake this one.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let first = std::pin::Pin::new(&mut body.frame()).poll(&mut cx);
+    match first {
+        std::task::Poll::Ready(Some(Ok(frame))) => frame.into_data().unwrap_or_default(),
+        _ => bytes::Bytes::new(),
+    }
 }
 
 #[cfg(test)]
@@ -715,7 +733,7 @@ mod tests {
             .body(())
             .expect("valid request")
             .into_parts();
-        (runtime_api_request_from_parts(&parts, Vec::new()), parts)
+        (runtime_api_request_from_parts(&parts, bytes::Bytes::new()), parts)
     }
 
     const S3_LIKE: crate::VirtualHostAddressing =

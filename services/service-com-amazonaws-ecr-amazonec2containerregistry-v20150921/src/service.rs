@@ -611,7 +611,7 @@ impl<Eng: Send + Sync + 'static> Service for EmulatedService<Eng> {
         // A registry request names no modelled operation either — the registry API's paths
         // are not in the model — so this is where a `docker pull` is served.
         let target = registry_v2::registry_v2_target(path)?;
-        Some(self.serve_registry_v2(req, &target))
+        Some(off_the_runtime(|| self.serve_registry_v2(req, &target)))
     }
 
     fn override_framework_error(
@@ -703,6 +703,22 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     }
 }
 
+/// Run `work`, which can hold its thread for as long as a layer takes to hash, so that the
+/// runtime moves everything else that thread serves to another one.
+///
+/// A pushed layer is hashed and read as an archive with the repository store locked, and a
+/// pull waits for that lock. The connections the emulator relays to its Valkey and PostgreSQL
+/// containers run on the same threads, and would wait as well.
+fn off_the_runtime<T>(work: impl FnOnce() -> T) -> T {
+    use ::tokio::runtime::{Handle, RuntimeFlavor};
+
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => ::tokio::task::block_in_place(work),
+        // A single-threaded runtime has no other thread to move its tasks to.
+        _ => work(),
+    }
+}
+
 /// The body of a download refusal that found no layer: one sentence carrying nothing from
 /// the request, so a caller cannot probe for layers it was not handed a URL for.
 const DOWNLOAD_NOT_FOUND_MESSAGE: &str = "The specified key does not exist.";
@@ -743,9 +759,9 @@ fn method_not_allowed() -> RtResponse {
 /// own length.
 ///
 /// `with_body` is false for a `HEAD`, which reports the layer's length without its bytes.
-fn layer_response(content: &[u8], with_body: bool) -> RtResponse {
+fn layer_response(content: &::bytes::Bytes, with_body: bool) -> RtResponse {
     let body = if with_body {
-        SdkBody::from(content.to_vec())
+        SdkBody::from(content.clone())
     } else {
         SdkBody::empty()
     };

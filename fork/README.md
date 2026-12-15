@@ -468,6 +468,8 @@ upstream ships the fix.
 | STS | A presigned `GetCallerIdentity`, an EKS token's request, is valid for 15 minutes from `X-Amz-Date` whatever its `X-Amz-Expires`, as STS accepts it (`vendor/server/src/request_authentication.rs`) | not reported yet |
 | RDS (and core listeners) | An instance created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves it, so `Endpoint.Port` matches it | aws/aws-emulator#537 |
 | Core server | A request signed with SigV4A (`AWS4-ECDSA-P256-SHA256`) is verified against the public key of its credential, and its access key is the caller's (`vendor/server/src/request_authentication_sigv4a.rs`, `extract_akid` in `vendor/server/src/lib.rs`) | not reported yet |
+| Core router | A service's buffered answer reaches the connection without being copied (`buffered_bytes` in `vendor/smithy-server-runtime/src/multi_service_router.rs`), so a large body does not hold a runtime thread | not reported yet |
+| ECR | A layer push or pull does not stall the connections served by the same runtime (`off_the_runtime` in `src/service.rs`) | not reported yet |
 | Core router | `MultiServiceRouter` runs an installed `RequestAuthorizer` after request authentication (`vendor/smithy-server-runtime/src/multi_service_router.rs`), which `iam-gate/` installs | not reported yet |
 | ElastiCache | `DeleteReplicationGroup` is implemented | aws/aws-emulator#355 |
 | STS | `AssumeRoleWithWebIdentity` verifies tokens against a service account key set registered for an EKS cluster's issuer | not reported yet |
