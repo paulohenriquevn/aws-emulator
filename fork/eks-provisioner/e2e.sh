@@ -99,11 +99,16 @@ export AWS_CA_BUNDLE=$EMU_DIR/ca.pem AWS_SHARED_CREDENTIALS_FILE=$EMU_DIR/emulat
 export AWS_REGION=$REGION AWS_DEFAULT_REGION=$REGION AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
 
 # An attached volume is a loop device, which takes root.
-AS_ROOT=(env)
-[[ $(id -u) == 0 ]] || AS_ROOT=(sudo -E env "PATH=$PATH")
+AS_ROOT=()
+[[ $(id -u) == 0 ]] || AS_ROOT=(sudo -n)
 start_provisioner() {
-  "${AS_ROOT[@]}" "$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >>"$WORK/provisioner.log" 2>&1 &
+  # Each variable by name: the runner's sudo (sudo-rs) ignores -E.
+  local environment
+  mapfile -t environment < <(env | grep -E '^(AWS_[A-Z_]+|POD_IDENTITY_WEBHOOK_IMAGE|HOME|PATH|SSL_CERT_FILE)=')
+  "${AS_ROOT[@]}" env "${environment[@]}" "$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >>"$WORK/provisioner.log" 2>&1 &
   PROVISIONER_PID=$!
+  sleep 3
+  kill -0 "$PROVISIONER_PID" 2>/dev/null || "${AS_ROOT[@]}" kill -0 "$PROVISIONER_PID" 2>/dev/null || fail "the provisioner stopped as it started; see $WORK/provisioner.log"
 }
 stop_provisioner() { "${AS_ROOT[@]}" pkill "$1" -f "^$PROVISIONER --regions" || true; }
 start_provisioner
