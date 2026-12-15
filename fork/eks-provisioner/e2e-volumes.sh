@@ -21,6 +21,12 @@ CSI_ROLE=$(aws iam create-role --role-name "$CLUSTER-ebs-csi" --query Role.Arn -
   jq -cn --arg provider "$PROVIDER" --arg federated "arn:aws:iam::$ACCOUNT:oidc-provider/$PROVIDER" \
     '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{Federated:$federated},Action:"sts:AssumeRoleWithWebIdentity",
       Condition:{StringEquals:{($provider+":sub"):"system:serviceaccount:kube-system:ebs-csi-controller-sa",($provider+":aud"):"sts.amazonaws.com"}}}]}')")
+# The emulator enforces the role: without these the driver's health check answers 403.
+CSI_ACTIONS='["ec2:DescribeAvailabilityZones","ec2:DescribeInstances","ec2:DescribeInstanceTypes","ec2:DescribeVolumes",
+  "ec2:DescribeVolumeStatus","ec2:DescribeVolumesModifications","ec2:DescribeSnapshots","ec2:DescribeTags","ec2:CreateTags",
+  "ec2:CreateVolume","ec2:DeleteVolume","ec2:AttachVolume","ec2:DetachVolume","ec2:ModifyVolume"]'
+aws iam put-role-policy --role-name "$CLUSTER-ebs-csi" --policy-name ebs-csi --policy-document \
+  "$(jq -cn --argjson actions "$CSI_ACTIONS" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:$actions,Resource:"*"}]}')"
 helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
   --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
   --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
