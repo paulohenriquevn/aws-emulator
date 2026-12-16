@@ -218,9 +218,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // account holds no role under "referenced a resource entity that does not
         // exist".
         let role_key = crate::state::name_key(&input.role_name);
-        // Which role the request addresses, and under which path the account or the
-        // owning service holds it: the one reading in `crate::state` every protection in
-        // this crate shares (`addressed_role_path`).
+        // Which role the request addresses, and under which path the account holds it:
+        // the one reading in `crate::state` every protection in this crate shares
+        // (`addressed_role_path`).
         let addressed_path = store.addressed_role_path(&input.role_name);
 
         // IAM authorizes its own API: the signing principal's identity-based policies are

@@ -216,9 +216,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The role is named (friendly name, not ARN) and IAM entity names "are not
         // distinguished by case", so the case-folded name is the identity.
         let role_key = crate::state::name_key(&input.role_name);
-        // Which role the request addresses, and under which path the account or the
-        // owning service holds it: the one reading in `crate::state` every protection in
-        // this crate shares (`addressed_role_path`).
+        // Which role the request addresses, and under which path the account holds it:
+        // the one reading in `crate::state` every protection in this crate shares
+        // (`addressed_role_path`).
         let addressed_path = store.addressed_role_path(&input.role_name);
 
         // IAM authorizes its own API: the signing principal's identity-based policies are
@@ -244,8 +244,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
 
         // The role's PATH is what tells this operation whether the role is
         // service-linked, read above through the one reading in `crate::state` every
-        // protection in this crate shares. A name neither the account nor any service
-        // holds "referenced a resource entity that does not exist".
+        // protection in this crate shares. A name the account holds no role under
+        // "referenced a resource entity that does not exist".
         let Some(path) = addressed_path else {
             return Err(PutRolePermissionsBoundaryErrorModeled::NoSuchEntityException(
                 NoSuchEntityException {
@@ -325,9 +325,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // records the boundary its own request carried — so a role is indistinguishable
         // whichever operation set its boundary.
         //
-        // The boundary is written to the account's OWN record of the role: a name that
-        // resolved only to a role a service keeps provisioned is service-linked, so it
-        // was already refused above and cannot reach here.
+        // The boundary is written to the account's OWN record of the role, the same
+        // record the path above was read from.
         let Some(role) = store.roles.get_mut(&role_key) else {
             return Err(PutRolePermissionsBoundaryErrorModeled::NoSuchEntityException(
                 NoSuchEntityException {

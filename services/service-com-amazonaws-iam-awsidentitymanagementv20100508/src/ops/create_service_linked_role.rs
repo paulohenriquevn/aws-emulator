@@ -288,12 +288,10 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // (`smithy_query(query="operation", operation="CreateServiceLinkedRole")`),
         // so the duplicate is refused through `InvalidInputException`.
         //
-        // The duplicate is taken against the ACCOUNT's own roles only. A name
-        // `crate::state::service_provisioned_role` resolves — the role the owning
-        // service keeps provisioned, which `GetRole` reports — is not a record of
-        // the account's, and this create is how the account asks for one of its
-        // own, so it is accepted and every later read reports the created record
-        // (that contract is written out beside `service_provisioned_role`).
+        // The duplicate is taken against the ACCOUNT's own roles, which is where a
+        // service-linked role lives once it was created: before this create, a
+        // published service-linked role name names no role at all, and after it
+        // every read reports the created record.
         let key = crate::state::name_key(&role_name);
         if store.roles.contains_key(&key) {
             return Err(CreateServiceLinkedRoleErrorModeled::InvalidInputException(

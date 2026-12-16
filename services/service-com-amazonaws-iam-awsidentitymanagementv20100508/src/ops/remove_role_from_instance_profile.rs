@@ -228,12 +228,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             );
         }
         let role_key = crate::state::name_key(&input.role_name);
-        // Which role the request addresses, and under which path the account or the
-        // owning service holds it, is the one reading in `crate::state` every protection
-        // in this crate shares (`addressed_role_path`): a role name AWS PUBLISHES for a
-        // service still names a role — the one that service keeps provisioned, which
-        // `GetRole` reports — and a name neither the account nor any service holds
-        // "referenced a resource entity that does not exist".
+        // Which role the request addresses, and under which path the account holds it,
+        // is the one reading in `crate::state` every protection in this crate shares
+        // (`addressed_role_path`): a name the account holds no role under, a published
+        // service-linked role name nobody created included, "referenced a resource
+        // entity that does not exist".
         let Some(role_path) = store.addressed_role_path(&input.role_name) else {
             return Err(
                 RemoveRoleFromInstanceProfileErrorModeled::NoSuchEntityException(

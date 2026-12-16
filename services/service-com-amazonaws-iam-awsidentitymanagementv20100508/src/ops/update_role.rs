@@ -169,9 +169,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The role is named by its friendly name (not an ARN) and IAM entity names "are
         // not distinguished by case", so the case-folded name is the identity. This
         // operation CHANGES the account's own record of a role, so it answers from the
-        // store alone: a name only `crate::state::service_provisioned_role` resolves is
-        // still "a resource entity that does not exist" here, as that function's own
-        // documentation records.
+        // store alone: a name the account holds no role under, a published
+        // service-linked role name nobody created included, is "a resource entity that
+        // does not exist" here.
         //
         // "Updates the description or maximum session duration setting of a role": each
         // setting the request CARRIES replaces the one the role held, spelled exactly as

@@ -13,11 +13,11 @@
 //! 2. a second role added to an instance profile is refused `LimitExceeded` naming the
 //!    quota IAM names for it, `InstanceSessionsPerInstanceProfile`, with the quota's
 //!    value — the quota NAME is the only machine-readable discriminator in the body;
-//! 3. a role a SERVICE keeps provisioned under the name AWS publishes for it is a role
-//!    that exists and is modifiable by AWS alone, so every operation of this service that
-//!    protects a service-linked role refuses one addressed to such a name with
-//!    `UnmodifiableEntity` (HTTP 400) and IAM's protected-role sentence, not with
-//!    `NoSuchEntity`.
+//! 3. a service-linked role, once created under the name AWS publishes for its service,
+//!    is modifiable by AWS alone, so every operation of this service that protects a
+//!    service-linked role refuses one addressed to such a role with `UnmodifiableEntity`
+//!    (HTTP 400) and IAM's protected-role sentence; before the create the name is no role
+//!    at all, and the same operations answer `NoSuchEntity`.
 //!
 //! And one rule about a document that is no policy at all: the validator that reads an
 //! IDENTITY or resource policy gives no diagnosis of a document it cannot read as a
@@ -29,7 +29,7 @@
 //!
 //! Each test is a TABLE whose rows differ along what its rule generalises over: which
 //! operation of the family is called, which entity kind it addresses, the owner and path
-//! of the policy named, the service a provisioned role is linked to, and the way a
+//! of the policy named, the service a service-linked role is linked to, and the way a
 //! document fails to be a policy. Every assertion compares the WHOLE message, so a
 //! sentence that merely contains AWS's text is not enough.
 //!
@@ -261,28 +261,44 @@ async fn adding_a_second_role_to_an_instance_profile_names_the_instance_sessions
     }
 }
 
-/// RULE 3: the service-linked-role protection is about the ROLE, not about which record
-/// resolved it — so every operation of this service that protects a service-linked role
-/// refuses one addressed to a role a SERVICE keeps provisioned under its published name
-/// with 400 `UnmodifiableEntity` and IAM's protected-role sentence, and the role is still
-/// reported afterwards.
+/// RULE 3: a service-linked role created under its published name is protected, so
+/// every operation of this service that protects a service-linked role refuses one
+/// addressed to it with 400 `UnmodifiableEntity` and IAM's protected-role sentence, and
+/// the role is still reported afterwards.
 ///
 /// The rows span the operations that carry the protection and the published role names:
 /// a service's plain role, one whose AWS-assigned label differs from its principal's, and
 /// one suffixed with the resource type it scales. Source for the names:
 /// `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`, the catalog
-/// `tests/all/service_provisioned_roles.rs` pins against the services' own "Using
+/// `tests/all/service_linked_role_existence.rs` pins against the services' own "Using
 /// service-linked roles" pages.
 #[tokio::test]
-async fn changing_a_role_a_service_keeps_provisioned_is_refused_as_unmodifiable() {
+async fn changing_a_created_service_linked_role_is_refused_as_unmodifiable() {
     let published = [
-        "AWSServiceRoleForECS",
-        "AWSServiceRoleForComputeOptimizer",
-        "AWSServiceRoleForApplicationAutoScaling_DynamoDBTable",
+        ("ecs.amazonaws.com", "AWSServiceRoleForECS"),
+        ("compute-optimizer.amazonaws.com", "AWSServiceRoleForComputeOptimizer"),
+        (
+            "dynamodb.application-autoscaling.amazonaws.com",
+            "AWSServiceRoleForApplicationAutoScaling_DynamoDBTable",
+        ),
     ];
 
-    for role_name in published {
+    for (service_principal, role_name) in published {
         let router = router();
+        // The role exists only once it was created: the create is what puts it in the
+        // account, under the name AWS publishes for the service.
+        let created = ok(
+            &router,
+            role_name,
+            "CreateServiceLinkedRole",
+            &[("AWSServiceName", service_principal)],
+        )
+        .await;
+        assert_eq!(
+            element(&created, "RoleName"),
+            role_name,
+            "case {role_name:?}: expected the create to assign the published name, got {created}"
+        );
         let policy_arn = {
             let body = ok(
                 &router,
@@ -377,9 +393,9 @@ async fn changing_a_role_a_service_keeps_provisioned_is_refused_as_unmodifiable(
             );
         }
 
-        // The role the service keeps provisioned is still reported, under the
-        // service-linked path — which is what shows every refusal above came from the
-        // protection rather than from the name resolving to nothing.
+        // The created role is still reported, under the service-linked path, which is
+        // what shows every refusal above came from the protection rather than from the
+        // name resolving to nothing.
         let body = ok(&router, role_name, "GetRole", &[("RoleName", role_name)]).await;
         let path = element(&body, "Path");
         assert!(
@@ -394,13 +410,13 @@ async fn changing_a_role_a_service_keeps_provisioned_is_refused_as_unmodifiable(
     }
 }
 
-/// RULE: a name NEITHER the account holds NOR a service keeps provisioned is still
-/// "a resource entity that does not exist" on every one of those operations — the
-/// protection above adds no role.
+/// RULE: a name the account holds no role under is still "a resource entity that does
+/// not exist" on every one of those operations, a published service-linked role name
+/// nobody created included: the protection above adds no role.
 ///
-/// The rows span names close to a published one but outside the catalog: the prefix with
-/// nothing after it, a published name one character short and one character long, and a
-/// plain name nothing created.
+/// The rows span names close to a published one but outside the catalog (the prefix with
+/// nothing after it, a published name one character short and one character long), a
+/// published name nobody created, and a plain name nothing created.
 #[tokio::test]
 async fn changing_a_role_nothing_holds_is_still_not_found() {
     let router = router();
@@ -408,6 +424,7 @@ async fn changing_a_role_nothing_holds_is_still_not_found() {
         "AWSServiceRoleFor",
         "AWSServiceRoleForEC",
         "AWSServiceRoleForECSs",
+        "AWSServiceRoleForECS",
         "absent-role",
     ];
     for role_name in absent {

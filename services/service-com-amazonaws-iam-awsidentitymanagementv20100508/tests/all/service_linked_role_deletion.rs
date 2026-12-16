@@ -313,9 +313,9 @@ async fn a_repeated_submit_while_the_deletion_is_in_flight_answers_the_earlier_t
 }
 
 /// RULE: this operation deletes a SERVICE-LINKED role of the account, so a name the
-/// account holds no such role under — one it holds nothing under, one it holds a role
-/// that is linked to no service under, or one only the owning service's own
-/// provisioned role answers to — "referenced a resource entity that does not exist"
+/// account holds no such role under (one it holds nothing under, one it holds a role
+/// that is linked to no service under, or a published service-linked role name nobody
+/// created) "referenced a resource entity that does not exist"
 /// and is refused with `NoSuchEntity` (HTTP 404).
 #[tokio::test]
 async fn a_name_the_account_holds_no_service_linked_role_under_is_not_found() {
@@ -354,9 +354,9 @@ async fn a_name_the_account_holds_no_service_linked_role_under_is_not_found() {
 
     // Rows: a name nothing was ever created under, a near-miss of one that was, the two
     // roles above (held, but linked to no service), a name AWS publishes for a
-    // service-linked role the account never created (the provisioned role
-    // `tests/all/service_provisioned_roles.rs` covers, which `GetRole` reports and this
-    // submit does not delete), and a name at the longest length `roleNameType` admits.
+    // service-linked role the account never created (no role exists until one is
+    // created, as `tests/all/service_linked_role_existence.rs` states), and a name at the
+    // longest length `roleNameType` admits.
     let longest = "r".repeat(state::MAX_ROLE_NAME_CHARACTERS);
     for absent in [
         "nobody",
