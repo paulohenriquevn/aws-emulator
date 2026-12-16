@@ -655,3 +655,30 @@ async fn a_dropped_container_leaves_a_newer_one_of_its_name_running() {
     TcpStream::connect(address).await.expect("the newer container still accepts connections");
     drop(newer);
 }
+
+/// A container started right after one of the same name was dropped starts: the name is
+/// waited for while the dropped one is still being removed, instead of `docker run`
+/// failing because the name is taken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn a_container_started_while_one_of_its_name_is_removed_starts() {
+    use postgres_container::{ContainerSpec, PostgresContainer};
+    let _serial = container_backend();
+    let spec = ContainerSpec {
+        name: postgres_container::container_name("db-reused-name"),
+        image: postgres_container::image_for(postgres_container::DEFAULT_IMAGE_REPOSITORY, Some("16")),
+        master_username: MASTER_USER.to_string(),
+        master_password: MASTER_PASSWORD.to_string(),
+        database: None,
+    };
+    let older = PostgresContainer::start(spec.clone());
+    older.ready().await.expect("the older container is ready");
+
+    drop(older);
+    let newer = PostgresContainer::start(spec.clone());
+    let started = newer.ready().await;
+
+    assert!(started.is_ok(), "the newer container must start: {started:?}");
+    drop(newer);
+}

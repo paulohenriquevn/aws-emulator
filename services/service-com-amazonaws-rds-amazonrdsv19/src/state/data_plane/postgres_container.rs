@@ -325,13 +325,7 @@ async fn run_container(
     started: &std::sync::OnceLock<String>,
     abandoned: impl Fn() -> bool,
 ) -> Result<SocketAddr, String> {
-    // A container of the same name is one an earlier emulator left behind.
-    let _ = Command::new("docker")
-        .args(["rm", "-f", "-v", &spec.name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    free_container_name(&spec.name).await?;
     let database = spec.database.clone().unwrap_or_else(|| "postgres".to_string());
     let output = Command::new("docker")
         .args([
@@ -395,6 +389,40 @@ async fn run_container(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("{} did not accept connections within {READY_TIMEOUT:?}", spec.name));
+        }
+        tokio::time::sleep(READY_POLL).await;
+    }
+}
+
+/// How long a container name may stay taken by a container being removed.
+const NAME_RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Remove the container named `name`, if any, and wait until Docker holds none of that
+/// name. A container of the same name is one an earlier emulator left behind, or one a
+/// dropped [`PostgresContainer`] of this process is still removing (its removal runs on a
+/// thread of its own); while Docker removes it, `docker rm -f` answers that the removal is
+/// in progress and `docker run --name` would fail because the name is taken.
+async fn free_container_name(name: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + NAME_RELEASE_TIMEOUT;
+    loop {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let held = Command::new("docker")
+            .args(["container", "inspect", name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map_err(|error| format!("docker container inspect could not be started: {error}"))?;
+        if !held.success() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("container name {name} was still in use after {NAME_RELEASE_TIMEOUT:?}"));
         }
         tokio::time::sleep(READY_POLL).await;
     }
