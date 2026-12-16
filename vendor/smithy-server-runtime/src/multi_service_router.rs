@@ -51,13 +51,15 @@ pub struct MultiServiceRouter {
 ///
 /// `operation` is the operation's name as the service's protocol routes it (the `Action`
 /// field, the `X-Amz-Target` suffix, or the REST route's operation), and `signing_name` the
-/// claiming service's SigV4 signing name. A refusal is a 403 with the `Denied` code and
-/// message, rendered in the service's own protocol. A call one emulated service makes into
-/// another on a caller's behalf is not asked about.
+/// claiming service's SigV4 signing name. `body` is the request body as the client sent it,
+/// so the authorizer can read which resource a body-addressed operation names. A refusal is
+/// a 403 with the `Denied` code and message, rendered in the service's own protocol. A call
+/// one emulated service makes into another on a caller's behalf is not asked about.
 pub trait RequestAuthorizer: Send + Sync {
     fn authorize(
         &self,
         parts: &http::request::Parts,
+        body: &[u8],
         credential_store: &CredentialStore,
         signing_name: &str,
         operation: &str,
@@ -297,6 +299,7 @@ impl MultiServiceRouter {
             (Some(authorizer), 0) => match wire.protocol().routing_key(&rt_req) {
                 Ok(operation) => authorizer.authorize(
                     &parts,
+                    &_body,
                     &self.credential_store,
                     svc.definition().identity().signing_name(),
                     operation,
