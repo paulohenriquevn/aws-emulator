@@ -299,8 +299,8 @@ jobs:
 
   service-suites:
     name: service-suites
-    # The suites of the other services the fork changed (ECR, S3, EKS, CloudFront, STS, EKS
-    # Auth) and of vendor/server. None of them compiles the router.
+    # The suites of the other services the fork changed (IAM, ECR, S3, EKS, CloudFront, STS,
+    # EKS Auth) and of vendor/server. None of them compiles the router.
     needs: tested-tree
     if: ${{ !inputs.emulator-run-id && !needs.tested-tree.outputs.run-id }}
     runs-on: ubuntu-latest
@@ -313,6 +313,12 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/prepare-rust
+
+      - name: IAM service-linked roles exist only once created
+        # The whole IAM suite: the fork changed which roles every role operation resolves.
+        run: |
+          cargo test -p service-com-amazonaws-iam-awsidentitymanagementv20100508 --lib
+          cargo test -p service-com-amazonaws-iam-awsidentitymanagementv20100508 --test all
 
       - name: Docker push to the ECR registry endpoint
         run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all registry_v2

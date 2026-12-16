@@ -19,8 +19,10 @@ use service_com_amazonaws_iam_awsidentitymanagementv20100508::state;
 use crate::user_lifecycle::{call, element, elements, error_code, router};
 
 /// How long a test waits for a submitted deletion to become due: the span the
-/// service holds it in flight for, plus a second so the instant has passed.
-fn deletion_span() -> ::std::time::Duration {
+/// service holds it in flight for, plus a second so the instant has passed. Shared
+/// with `tests/all/service_linked_role_existence.rs`, so both suites wait for a
+/// deletion the same way.
+pub(crate) fn deletion_span() -> ::std::time::Duration {
     ::std::time::Duration::from_secs(state::SERVICE_LINKED_ROLE_DELETION_SECONDS as u64 + 1)
 }
 
