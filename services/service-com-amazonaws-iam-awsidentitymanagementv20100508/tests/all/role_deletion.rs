@@ -127,8 +127,10 @@ async fn deleting_a_role_releases_that_role_and_leaves_the_others() {
 /// rather than reported as deleted, and the refusal changes nothing.
 ///
 /// The rows are names the account never held: one unrelated, two near-misses of a held
-/// name, the held name with one character appended, and a name at the longest length
-/// `roleNameType` admits.
+/// name, the held name with one character appended, a name at the longest length
+/// `roleNameType` admits, and a name AWS publishes for a service-linked role nobody
+/// created (no role exists under it until one is created, so it is not found rather than
+/// refused as a protected role).
 #[tokio::test]
 async fn deleting_a_role_the_account_does_not_hold_is_not_found() {
     let router = router();
@@ -148,7 +150,14 @@ async fn deleting_a_role_the_account_does_not_hold_is_not_found() {
     let role_id = element(&created, "RoleId");
 
     let longest = "l".repeat(64);
-    for absent in ["nobody", "hel", "helds", "held1", longest.as_str()] {
+    for absent in [
+        "nobody",
+        "hel",
+        "helds",
+        "held1",
+        longest.as_str(),
+        "AWSServiceRoleForAPIGateway",
+    ] {
         let (status, body) = call(&router, "DeleteRole", &[("RoleName", absent)]).await;
         assert_eq!(
             status, 404,

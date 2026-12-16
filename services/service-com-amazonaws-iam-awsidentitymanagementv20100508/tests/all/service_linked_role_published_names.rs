@@ -83,7 +83,8 @@ fn mechanically_derived_name(service_principal: &str) -> String {
 /// its principal names, so `CreateServiceLinkedRole` files the role under that name
 /// and reports it there, `GetRole` on that name answers 200 with that same role, and
 /// a name a transformation of the principal's labels produces instead addresses no
-/// role (`NoSuchEntity`, HTTP 404).
+/// role (`NoSuchEntity`, HTTP 404). Before the create, the assigned name addresses no
+/// role either: a service-linked role exists only once it was created.
 #[tokio::test]
 async fn the_role_is_filed_and_read_under_the_name_aws_assigns_the_service() {
     for (service_principal, assigned_name) in ASSIGNED_NAMES {
@@ -92,14 +93,19 @@ async fn the_role_is_filed_and_read_under_the_name_aws_assigns_the_service() {
         // duplicate, and the rows are independent services.
         let router = router();
 
-        // The service keeps its role provisioned, so the assigned name resolves
-        // before the account asks for one of its own — while the mechanically
-        // derived name resolves nothing at all.
+        // Nothing created the role yet, so the assigned name resolves no role, and
+        // neither does the mechanically derived name.
         let (status, body) = call(&router, "GetRole", &[("RoleName", assigned_name)]).await;
         assert_eq!(
-            status, 200,
-            "case {case:?}: expected GetRole on {assigned_name:?} to answer 200, \
-             got {status}: {body}"
+            status, 404,
+            "case {case:?}: expected GetRole on the never-created {assigned_name:?} to \
+             answer 404, got {status}: {body}"
+        );
+        assert_eq!(
+            error_code(&body),
+            "NoSuchEntity",
+            "case {case:?}: expected NoSuchEntity for {assigned_name:?}, got {:?}",
+            error_code(&body)
         );
         let derived = mechanically_derived_name(service_principal);
         assert_ne!(

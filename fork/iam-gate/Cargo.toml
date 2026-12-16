@@ -1,6 +1,6 @@
 [package]
 name = "aws-emulator-fork-iam-gate"
-description = "Applies the caller's IAM identity-based policies to every service the fork mounts, at the level of the action."
+description = "Applies the caller's IAM identity-based policies to every service the fork mounts, on the resource where it knows it and on the action otherwise."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

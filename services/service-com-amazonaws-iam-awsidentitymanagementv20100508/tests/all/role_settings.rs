@@ -436,8 +436,8 @@ async fn an_update_changes_no_other_roles_settings() {
 
 /// RULE: a name the ACCOUNT does not hold "referenced a resource entity that does not
 /// exist" — the modelled `NoSuchEntityException` (HTTP 404) — and the call persists
-/// nothing, including for a role name AWS publishes for a service but this account has
-/// never created.
+/// nothing, including for a role name AWS publishes for a service but nobody has created:
+/// a service-linked role exists only once it was created.
 #[tokio::test]
 async fn updating_a_role_the_account_does_not_hold_is_not_found() {
     let router = router();
@@ -468,8 +468,8 @@ async fn updating_a_role_the_account_does_not_hold_is_not_found() {
         // The refused update minted nothing: the name still resolves to no role of the
         // account's.
         let (get_status, got) = call(&router, "GetRole", &[("RoleName", role_name)]).await;
-        assert!(
-            get_status == 404 || element(&got, "Path").starts_with("/aws-service-role/"),
+        assert_eq!(
+            get_status, 404,
             "case {role_name:?}: a refused update must persist no role, got {get_status}: {got}"
         );
     }

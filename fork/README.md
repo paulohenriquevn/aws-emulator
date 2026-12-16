@@ -366,14 +366,21 @@ name, with `monitoring` read as `cloudwatch`, and S3 operations mapped to the ac
 is a 403 in the service's protocol: `UnauthorizedOperation` for EC2, `AccessDeniedException` for
 the JSON protocols and `AccessDenied` for the others.
 
-The decision is simulated at the action level, because the router does not know which resource a
-request addresses or what its condition keys would hold. An `Allow` counts for every action it
-names, whatever its `Resource` and `Condition`. A `Deny` counts only on `"Resource": "*"` without
-a condition. A role missing an action is refused, and a role whose grant is scoped by ARN or tag
-(as the AWS Load Balancer Controller's policy is) is not refused by mistake. A scoped `Deny` is
-not applied at all.
+For ECR the gate names the resource a call addresses: the repository its body names
+(`repositoryName`, with `registryId` as the account), the `resourceArn` of a tagging call, and
+`*` for `GetAuthorizationToken`. A statement then counts only where its `Resource` or
+`NotResource` covers that ARN, as on AWS, so a role allowed `ecr:CreateRepository` on
+`repository/acme-tenants/*` is refused `other/web`. Condition keys are not known: an `Allow`
+counts whatever its `Condition` says, and a `Deny` with a `Condition` is not applied.
 
-Not asked about: the account's own credential (the emulator's administrator), an unsigned
+Every other call is decided at the action level, because the gate does not yet name its resource
+(#48). An `Allow` counts for every action it names, whatever its `Resource` and `Condition`. A
+`Deny` counts only on `"Resource": "*"` without a condition. A role missing an action is refused,
+and a role whose grant is scoped by ARN or tag (as the AWS Load Balancer Controller's policy is) is
+not refused by mistake. A scoped `Deny` is not applied at all.
+
+Not asked about: the account's own credential (the emulator's administrator, which stands for the
+account's root credentials and, like them, is not restricted by IAM policies), an unsigned
 request, a call one emulated service makes into another, a principal holding an AWS managed
 policy the emulator does not carry, and IAM, STS, Secrets Manager and ACM, which authorize their
 own calls. `fork/kubernetes/run.sh` turns the gate on and gives each role the policy its
@@ -384,7 +391,12 @@ controller documents.
 With `EMULATOR_RDS_BACKEND=docker`, `CreateDBInstance` for engine `postgres` starts a
 `postgres:<major version>` container (`EngineVersion=16.6` runs `postgres:16`; no version runs
 `postgres:17`) with the master user, its password (the request's, or the one RDS generated for
-the managed secret) and `DBName`. `EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
+the managed secret) and `DBName`. As on RDS, the master user is no superuser: it is
+`NOSUPERUSER CREATEDB CREATEROLE`, a member of `rds_superuser` (which holds `rds_password`,
+`rds_replication`, `pg_monitor` and `pg_signal_backend`), and owns its first database, so a
+statement only a superuser may run, such as `ALTER ROLE ... NOSUPERUSER`, fails as it does on
+RDS. The cluster's superuser is `rdsadmin`, with no password: the emulator reaches it through the
+container's local socket only. `EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
 repository, for a mirror. The emulator needs `docker` on its `PATH` and access to the Docker
 daemon. `fork/acceptance/run.sh` turns the backend on.
 

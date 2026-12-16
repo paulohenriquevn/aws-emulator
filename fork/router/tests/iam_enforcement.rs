@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: CC0-1.0
 
 //! With `EMULATOR_IAM_ENFORCE=on`, a call signed by an assumed role passes only when the
-//! role's identity-based policies allow its action (`fork/iam-gate`), while the emulator's own
-//! credential passes without any policy.
+//! role's identity-based policies allow its action (`fork/iam-gate`), on the resource it
+//! addresses where the gate can name it, while the emulator's own credential passes without
+//! any policy, as the account's root credentials do on AWS.
 //!
 //! The router runs with signature checks off, so a request is signed with the session's
 //! access key id alone.
@@ -116,6 +117,24 @@ async fn describe_repositories(router: &MultiServiceRouter, access_key_id: &str)
     (response.status().as_u16(), String::from_utf8_lossy(response.body()).into_owned())
 }
 
+async fn create_repository(router: &MultiServiceRouter, access_key_id: &str, repository: &str) -> (u16, String) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("host", format!("api.ecr.{REGION}.amazonaws.com"))
+        .header("authorization", authorization(access_key_id, "ecr"))
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", "AmazonEC2ContainerRegistry_V20150921.CreateRepository")
+        .body(Bytes::from(json!({"repositoryName": repository}).to_string()))
+        .expect("a well-formed request");
+    let response = router.dispatch(request).await;
+    (response.status().as_u16(), String::from_utf8_lossy(response.body()).into_owned())
+}
+
+async fn get_role(router: &MultiServiceRouter, access_key_id: &str, role_name: &str) -> (u16, String) {
+    query(router, access_key_id, "iam", "iam.amazonaws.com", "GetRole", "2010-05-08", &[("RoleName", role_name)]).await
+}
+
 /// A role `name` with the inline policy `policy`, and the access key id of a session of it.
 async fn session_of(router: &MultiServiceRouter, name: &str, policy: serde_json::Value) -> String {
     let trust = json!({
@@ -198,6 +217,51 @@ fn the_emulator_credential_needs_no_policy() {
             let (status, body) = describe_db_instances(&router, ADMINISTRATOR_KEY).await;
 
             assert_eq!(status, 200, "{body}");
+        })
+    });
+}
+
+#[test]
+fn a_grant_scoped_to_a_repository_prefix_refuses_a_repository_outside_it() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": "ecr:CreateRepository",
+                    "Resource": format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/*")
+                }]
+            });
+            let key = session_of(&router, "tenant-repositories", policy).await;
+
+            let (inside, inside_body) = create_repository(&router, &key, "acme-tenants/web").await;
+            let (outside, outside_body) = create_repository(&router, &key, "other/web").await;
+
+            assert_eq!(inside, 200, "{inside_body}");
+            assert_eq!(outside, 403, "{outside_body}");
+            assert!(outside_body.contains("AccessDenied"), "{outside_body}");
+        })
+    });
+}
+
+#[test]
+fn a_role_without_get_role_on_service_linked_roles_is_refused() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Action": "iam:GetRole", "Resource": "arn:aws:iam::*:role/app-*"}]
+            });
+            let key = session_of(&router, "app-reader", policy).await;
+            iam(&router, "CreateServiceLinkedRole", &[("AWSServiceName", "elasticloadbalancing.amazonaws.com")]).await;
+
+            let (own, own_body) = get_role(&router, &key, "app-reader").await;
+            let (linked, linked_body) = get_role(&router, &key, "AWSServiceRoleForElasticLoadBalancing").await;
+
+            assert_eq!(own, 200, "{own_body}");
+            assert_eq!(linked, 403, "{linked_body}");
+            assert!(linked_body.contains("AccessDenied"), "{linked_body}");
         })
     });
 }

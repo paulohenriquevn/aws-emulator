@@ -420,6 +420,34 @@ async fn the_endpoint_is_a_real_postgres_server_of_the_requested_major_version()
     );
 }
 
+/// The master user of an RDS for PostgreSQL instance is no superuser: it is a member of
+/// `rds_superuser` with `CREATEROLE` and `CREATEDB` ("Understanding the rds_superuser
+/// role", Amazon RDS User Guide). So it creates roles and databases, and a statement only a
+/// superuser may run, such as one that writes the `SUPERUSER` attribute, fails as on RDS.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn the_master_user_is_a_member_of_rds_superuser_and_no_superuser() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-master-role", "16").await;
+
+    let mut session = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    let superuser = query(&mut session, "SELECT rolsuper::text FROM pg_roles WHERE rolname = current_user").await;
+    let rds_superuser =
+        query(&mut session, "SELECT pg_has_role(current_user, 'rds_superuser', 'MEMBER')::text").await;
+    let create_role = query(&mut session, "CREATE ROLE tenant_owner LOGIN").await;
+    let create_database = query(&mut session, "CREATE DATABASE tenant_data").await;
+    let alter_superuser = query(&mut session, &format!("ALTER ROLE {MASTER_USER} NOSUPERUSER")).await;
+
+    assert_eq!(superuser.expect("pg_roles answers"), vec!["false".to_string()]);
+    assert_eq!(rds_superuser.expect("pg_has_role answers"), vec!["true".to_string()]);
+    assert!(create_role.is_ok(), "the master user creates roles: {create_role:?}");
+    assert!(create_database.is_ok(), "the master user creates databases: {create_database:?}");
+    let refused = alter_superuser.expect_err("ALTER ROLE ... NOSUPERUSER needs a superuser");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker; run with --ignored"]
 #[allow(clippy::await_holding_lock)]
@@ -625,5 +653,32 @@ async fn a_dropped_container_leaves_a_newer_one_of_its_name_running() {
 
     assert!(container_exists(&spec.name), "dropping the older container removed the newer {}", spec.name);
     TcpStream::connect(address).await.expect("the newer container still accepts connections");
+    drop(newer);
+}
+
+/// A container started right after one of the same name was dropped starts: the name is
+/// waited for while the dropped one is still being removed, instead of `docker run`
+/// failing because the name is taken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn a_container_started_while_one_of_its_name_is_removed_starts() {
+    use postgres_container::{ContainerSpec, PostgresContainer};
+    let _serial = container_backend();
+    let spec = ContainerSpec {
+        name: postgres_container::container_name("db-reused-name"),
+        image: postgres_container::image_for(postgres_container::DEFAULT_IMAGE_REPOSITORY, Some("16")),
+        master_username: MASTER_USER.to_string(),
+        master_password: MASTER_PASSWORD.to_string(),
+        database: None,
+    };
+    let older = PostgresContainer::start(spec.clone());
+    older.ready().await.expect("the older container is ready");
+
+    drop(older);
+    let newer = PostgresContainer::start(spec.clone());
+    let started = newer.ready().await;
+
+    assert!(started.is_ok(), "the newer container must start: {started:?}");
     drop(newer);
 }

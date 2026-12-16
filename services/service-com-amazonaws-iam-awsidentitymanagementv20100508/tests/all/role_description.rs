@@ -312,24 +312,26 @@ async fn an_update_changes_no_other_roles_description() {
     }
 }
 
-/// RULE: a name NEITHER the ACCOUNT holds NOR a service keeps provisioned "referenced a
-/// resource entity that does not exist" — the modelled `NoSuchEntityException` (HTTP 404)
-/// — and the call persists nothing.
+/// RULE: a name the account holds no role under "referenced a resource entity that does
+/// not exist" (the modelled `NoSuchEntityException`, HTTP 404), and the call persists
+/// nothing. A name AWS publishes for a service-linked role nobody created is such a name:
+/// the role exists only once it was created.
 #[tokio::test]
 async fn updating_a_role_the_account_does_not_hold_is_not_found() {
     let router = router();
     create_role(&router, "HeldRole", "/").await;
 
-    // Rows: a plain absent name, names one character either side of a held one, and the
-    // whole admitted alphabet. A role name AWS PUBLISHES for a service's own
-    // service-linked role is NOT among them: that name resolves to the role the service
-    // keeps provisioned, whose description IS the account's to set
-    // (`updating_a_service_linked_roles_description_is_served`).
+    // Rows: a plain absent name, names one character either side of a held one, the
+    // whole admitted alphabet, and two names AWS publishes for a service's own
+    // service-linked role that nothing created (source:
+    // `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`).
     let absent = [
         "absent",
         "HeldRol",
         "HeldRoles",
         "role_with+every=allowed.char@-",
+        "AWSServiceRoleForECS",
+        "AWSServiceRoleForComputeOptimizer",
     ];
     for role_name in absent {
         let (status, body) = update(&router, role_name, "a description for nothing").await;
@@ -346,8 +348,8 @@ async fn updating_a_role_the_account_does_not_hold_is_not_found() {
         // The refused update minted nothing: the name still resolves to no role of the
         // account's.
         let (get_status, got) = call(&router, "GetRole", &[("RoleName", role_name)]).await;
-        assert!(
-            get_status == 404 || element(&got, "Path").starts_with("/aws-service-role/"),
+        assert_eq!(
+            get_status, 404,
             "case {role_name:?}: a refused update must persist no role, got {get_status}: {got}"
         );
     }
@@ -363,23 +365,25 @@ async fn updating_a_role_the_account_does_not_hold_is_not_found() {
 /// RULE: a description is a setting of the account's own record of a role, not the
 /// permissions or trust relationship a service-linked role protects — so this update is
 /// served for such a role exactly as for any other, and a later `GetRole` reports the
-/// text it wrote. It is served whichever way the account comes to hold the role: one it
-/// created through `CreateServiceLinkedRole`, and one the owning service keeps
-/// provisioned under the name AWS publishes, which this update makes the account's own
-/// record of.
+/// text it wrote. It is served for a role created through `CreateServiceLinkedRole`
+/// whether the create named it with a derived name or with the name AWS publishes for the
+/// service.
 #[tokio::test]
 async fn updating_a_service_linked_roles_description_is_served() {
     let router = router();
 
-    // Rows spanning the service the role is linked to, and HOW the account comes to hold
-    // it: `(the role name, the service-linked path it must keep)`. The first three are
-    // created here; the last two are names AWS publishes that nothing created (source:
+    // Rows spanning the service the role is linked to, and the name the create gives it:
+    // `(the role name, the service-linked path it must keep)`. The last two principals
+    // are ones AWS publishes a role name for (source:
     // `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`, the catalog
-    // `tests/all/service_provisioned_roles.rs` pins).
+    // `tests/all/service_linked_role_existence.rs` pins), so their roles are created under
+    // that published name.
     let principals = [
         "lambda.amazonaws.com",
         "elasticbeanstalk.amazonaws.com",
         "autoscaling.amazonaws.com",
+        "ecs.amazonaws.com",
+        "compute-optimizer.amazonaws.com",
     ];
     let mut rows: Vec<(String, String)> = Vec::new();
     for principal in principals {
@@ -398,14 +402,6 @@ async fn updating_a_service_linked_roles_description_is_served() {
             format!("/aws-service-role/{principal}/"),
         ));
     }
-    rows.push((
-        "AWSServiceRoleForECS".to_string(),
-        "/aws-service-role/ecs.amazonaws.com/".to_string(),
-    ));
-    rows.push((
-        "AWSServiceRoleForComputeOptimizer".to_string(),
-        "/aws-service-role/compute-optimizer.amazonaws.com/".to_string(),
-    ));
 
     for (role_name, expected_path) in rows {
         for (description_case, description) in descriptions() {

@@ -20,9 +20,9 @@
 //! uses, whether the boundary names an AWS-managed or a customer-managed policy and the
 //! path that policy is filed under, how many set-and-clear cycles the role has seen, the
 //! form a name misses a held role by, the service a protected role is linked to and
-//! whether its name carries a custom suffix, and whether that protected role is one this
-//! account created or one its owning service keeps provisioned under the name AWS
-//! publishes. No single request is the specification.
+//! whether its name carries a custom suffix, and whether that protected role was created
+//! under a name the request derives or under the name AWS publishes for the service. No
+//! single request is the specification.
 //!
 //! The awsQuery harness (`router`, `call`, `element`, `elements`, `error_code`) is the one
 //! `tests/all/user_lifecycle.rs` owns; the boundary fixtures (`create_role`,
@@ -218,15 +218,17 @@ async fn clearing_the_boundary_of_a_name_no_role_is_held_under_is_refused() {
 
     // Rows spanning the forms a name can miss a held role by: never created, a near miss
     // of a held name, a held name with a separator the folded name does not have, the
-    // whole allowed alphabet, and a name carrying the service-linked role prefix that no
-    // service publishes — which shows the protected refusal below turns on the role's
-    // PATH, not on the shape of its name.
+    // whole allowed alphabet, a name carrying the service-linked role prefix that no
+    // service publishes (which shows the protected refusal below turns on the role's
+    // PATH, not on the shape of its name), and a name AWS publishes for a service-linked
+    // role nobody created, which is no role until one is created.
     let unknown = [
         "NoSuchRole",
         "HeldRole2",
         "held_role",
         "another+name=entirely.x@-",
         "AWSServiceRoleForNoServiceAtAll",
+        "AWSServiceRoleForECS",
     ];
     for role_name in unknown {
         let (status, body) = delete_boundary(&router, role_name).await;
@@ -378,28 +380,38 @@ async fn clearing_a_service_linked_roles_boundary_is_refused_as_unmodifiable() {
     }
 }
 
-/// The role names AWS PUBLISHES for a service's own service-linked role, which this
-/// account does not have to create for `GetRole` to report them.
+/// Service principals with the role names AWS PUBLISHES for their own service-linked
+/// role, the name `CreateServiceLinkedRole` assigns the role it creates for them.
 ///
 /// Source: `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`, the catalog
-/// `tests/all/service_provisioned_roles.rs` pins against the services' own "Using
+/// `tests/all/service_linked_role_existence.rs` pins against the services' own "Using
 /// service-linked roles" pages. The rows span a service's own role, a role whose
 /// AWS-assigned label drops the hyphen of the principal's, and one suffixed with the
 /// resource type it scales.
-const PUBLISHED_PROTECTED_ROLES: &[&str] = &[
-    "AWSServiceRoleForECS",
-    "AWSServiceRoleForComputeOptimizer",
-    "AWSServiceRoleForApplicationAutoScaling_DynamoDBTable",
+const PUBLISHED_PROTECTED_ROLES: &[(&str, &str)] = &[
+    ("ecs.amazonaws.com", "AWSServiceRoleForECS"),
+    ("compute-optimizer.amazonaws.com", "AWSServiceRoleForComputeOptimizer"),
+    (
+        "dynamodb.application-autoscaling.amazonaws.com",
+        "AWSServiceRoleForApplicationAutoScaling_DynamoDBTable",
+    ),
 ];
 
-/// RULE: the protection is about the ROLE, so it holds for a role a service keeps
-/// provisioned under its published name just as for one this account created through
-/// `CreateServiceLinkedRole` — the same 400 `UnmodifiableEntity` and the same sentence.
+/// RULE: the protection is about the ROLE, so it holds for a role created under the name
+/// AWS publishes for its service just as for one whose name the request derives: the same
+/// 400 `UnmodifiableEntity` and the same sentence.
 #[tokio::test]
-async fn clearing_the_boundary_of_a_role_a_service_keeps_provisioned_is_refused() {
+async fn clearing_the_boundary_of_a_role_created_under_its_published_name_is_refused() {
     let router = router();
 
-    for role_name in PUBLISHED_PROTECTED_ROLES {
+    for (principal, role_name) in PUBLISHED_PROTECTED_ROLES {
+        // The role exists only once it was created.
+        let minted = service_linked_role(&router, principal, None).await;
+        assert_eq!(
+            minted, *role_name,
+            "case {role_name:?}: expected the create to assign the published name, got \
+             {minted:?}"
+        );
         let (status, body) = delete_boundary(&router, role_name).await;
         assert_eq!(
             status, 400,
@@ -419,9 +431,8 @@ async fn clearing_the_boundary_of_a_role_a_service_keeps_provisioned_is_refused(
              {message:?}"
         );
 
-        // The role the service keeps provisioned is reported, and carries no boundary —
-        // which is what shows the refusal came from the protection rather than from the
-        // name resolving to nothing.
+        // The created role is reported, and carries no boundary, which is what shows the
+        // refusal came from the protection rather than from the name resolving to nothing.
         let reported = reported_boundary(&router, role_name).await;
         assert_eq!(
             reported, None,
