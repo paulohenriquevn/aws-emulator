@@ -5,7 +5,16 @@
 //! With [`BACKEND_ENV`] set to `docker`, `CreateDBInstance` for engine `postgres` starts a
 //! `postgres:<major version>` container instead of the in-process SQLite engine. The master
 //! user, its password and `DBName` are the ones the request gave (or the password RDS
-//! generated for a managed secret). The container listens on a loopback port only; what the
+//! generated for a managed secret).
+//!
+//! The master user holds the roles it holds on RDS ("Understanding the rds_superuser role",
+//! Amazon RDS User Guide): `LOGIN NOSUPERUSER INHERIT CREATEDB CREATEROLE NOREPLICATION`,
+//! a member of `rds_superuser`, which holds `rds_password` and `rds_replication` with their
+//! admin option and the predefined `pg_monitor` and `pg_signal_backend`. It owns the
+//! database it connects to first (`DBName`, else `postgres`). The cluster's superuser is
+//! [`ADMIN_USER`], whose password is removed once the roles exist, so no client logs in as
+//! it: the emulator reaches it through the container's local socket alone. So a statement
+//! only a superuser may run fails as it does on RDS. The container listens on a loopback port only; what the
 //! instance publishes as its `Endpoint` is still a listener of this emulator, and every
 //! connection it accepts is passed on byte for byte to the container
 //! ([`PostgresContainerProxy`]). So a client speaks to PostgreSQL itself (its SQL, its
@@ -58,6 +67,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often readiness is probed while the container starts.
 const READY_POLL: Duration = Duration::from_millis(500);
+
+/// The cluster's superuser, which RDS also names `rdsadmin` and reserves for itself.
+pub const ADMIN_USER: &str = "rdsadmin";
 
 /// The port PostgreSQL listens on inside the container.
 const CONTAINER_PORT: &str = "5432/tcp";
@@ -242,12 +254,13 @@ fn log_password_outcome(name: &str, outcome: Result<(), String>) {
     }
 }
 
-/// `ALTER USER` in the container `name`, through `psql`. The password travels on the
-/// standard input of `psql` as a variable, never on a command line.
+/// `ALTER USER` in the container `name`, through `psql` as [`ADMIN_USER`], as RDS changes
+/// the master password on its own behalf. The password travels on the standard input of
+/// `psql` as a variable, never on a command line.
 fn run_password_change(name: &str, username: &str, password: &str) -> Result<(), String> {
     use std::io::Write as _;
     let mut child = std::process::Command::new("docker")
-        .args(["exec", "-i", name, "psql", "-v", "ON_ERROR_STOP=1", "-q", "-U", username, "-d", "postgres"])
+        .args(["exec", "-i", name, "psql", "-v", "ON_ERROR_STOP=1", "-q", "-U", ADMIN_USER, "-d", "postgres"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -310,6 +323,72 @@ fn remove_container(id: String) {
     });
 }
 
+/// The roles the master user holds on RDS, created once the server accepts connections
+/// (see the module docs). Run by `psql` as [`ADMIN_USER`] over the container's local socket,
+/// in one transaction, with the names and the password set as psql variables before it.
+const MASTER_ROLES_SQL: &str = "\\set ON_ERROR_STOP 1
+BEGIN;
+CREATE ROLE rds_superuser NOLOGIN;
+CREATE ROLE rds_password NOLOGIN;
+CREATE ROLE rds_replication NOLOGIN;
+GRANT rds_password, rds_replication TO rds_superuser WITH ADMIN OPTION;
+GRANT pg_monitor, pg_signal_backend TO rds_superuser;
+CREATE ROLE :\"master\" LOGIN NOSUPERUSER INHERIT CREATEDB CREATEROLE NOREPLICATION PASSWORD :'password' VALID UNTIL 'infinity';
+GRANT rds_superuser TO :\"master\" WITH ADMIN OPTION;
+ALTER DATABASE :\"database\" OWNER TO :\"master\";
+ALTER ROLE rdsadmin PASSWORD NULL;
+COMMIT;
+";
+
+/// Create the master user as RDS does (see the module docs) in the container `name`, whose
+/// first database is `database`. The password travels on the standard input of `psql`.
+async fn create_master_roles(name: &str, username: &str, password: &str, database: &str) -> Result<(), String> {
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", name, "psql", "-q", "-X", "-U", ADMIN_USER, "-d", "postgres"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("docker exec could not be started: {error}"))?;
+    let script = format!(
+        "\\set master {}\n\\set password {}\n\\set database {}\n{MASTER_ROLES_SQL}",
+        psql_literal(username),
+        psql_literal(password),
+        psql_literal(database)
+    );
+    let mut stdin = child.stdin.take().ok_or("docker exec has no standard input")?;
+    stdin
+        .write_all(script.as_bytes())
+        .await
+        .map_err(|error| format!("writing to psql: {error}"))?;
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|error| format!("waiting for psql: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "creating the master user {username} in {name}: psql exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// A password for [`ADMIN_USER`] while the image initializes the cluster, read from the
+/// kernel's random source. It stops opening a session once [`create_master_roles`] removes
+/// it, and is never logged.
+fn initial_admin_password() -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|error| format!("reading /dev/urandom: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// A psql meta-command argument: single-quoted, where psql reads `''` as a quote and `\\`
 /// as a backslash.
 fn psql_literal(value: &str) -> String {
@@ -327,6 +406,10 @@ async fn run_container(
 ) -> Result<SocketAddr, String> {
     free_container_name(&spec.name).await?;
     let database = spec.database.clone().unwrap_or_else(|| "postgres".to_string());
+    if spec.master_username.eq_ignore_ascii_case(ADMIN_USER) {
+        return Err(format!("the master user cannot be {ADMIN_USER}, which RDS reserves for itself"));
+    }
+    let admin_password = initial_admin_password()?;
     let output = Command::new("docker")
         .args([
             "run",
@@ -347,8 +430,8 @@ async fn run_container(
             "127.0.0.1::5432",
             &spec.image,
         ])
-        .env("POSTGRES_USER", &spec.master_username)
-        .env("POSTGRES_PASSWORD", &spec.master_password)
+        .env("POSTGRES_USER", ADMIN_USER)
+        .env("POSTGRES_PASSWORD", &admin_password)
         .env("POSTGRES_DB", &database)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -377,13 +460,14 @@ async fn run_container(
             return Err(format!("{} was dropped while it started", spec.name));
         }
         let probe = Command::new("docker")
-            .args(["exec", &spec.name, "pg_isready", "-q", "-h", "127.0.0.1", "-p", "5432", "-U", &spec.master_username])
+            .args(["exec", &spec.name, "pg_isready", "-q", "-h", "127.0.0.1", "-p", "5432", "-U", ADMIN_USER])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await
             .map_err(|error| format!("docker exec pg_isready could not be started: {error}"))?;
         if probe.success() {
+            create_master_roles(&spec.name, &spec.master_username, &spec.master_password, &database).await?;
             tracing::info!(container = %spec.name, image = %spec.image, %address, "the PostgreSQL container accepts connections");
             return Ok(address);
         }
@@ -658,6 +742,15 @@ mod tests {
     #[test]
     fn a_startup_packet_is_framed_with_its_length() {
         assert_eq!(framed(&[1, 2]), vec![0, 0, 0, 6, 1, 2]);
+    }
+
+    #[test]
+    fn the_initial_admin_password_is_random_hex() {
+        let first = initial_admin_password().expect("a password");
+        let second = initial_admin_password().expect("a password");
+        assert_eq!(first.len(), 48);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, second);
     }
 
     #[test]
