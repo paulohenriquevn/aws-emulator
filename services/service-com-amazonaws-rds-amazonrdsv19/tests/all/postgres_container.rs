@@ -750,6 +750,8 @@ async fn a_dropped_container_leaves_a_newer_one_of_its_name_running() {
         master_username: MASTER_USER.to_string(),
         master_password: MASTER_PASSWORD.to_string(),
         database: None,
+        major_version: "16".to_string(),
+        allowed_extensions: postgres_container::EVERY_EXTENSION.to_string(),
     };
     let older = PostgresContainer::start(spec.clone());
     older.ready().await.expect("the older container is ready");
@@ -779,6 +781,8 @@ async fn a_container_started_while_one_of_its_name_is_removed_starts() {
         master_username: MASTER_USER.to_string(),
         master_password: MASTER_PASSWORD.to_string(),
         database: None,
+        major_version: "16".to_string(),
+        allowed_extensions: postgres_container::EVERY_EXTENSION.to_string(),
     };
     let older = PostgresContainer::start(spec.clone());
     older.ready().await.expect("the older container is ready");

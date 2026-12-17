@@ -975,12 +975,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .ok()
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| pg::DEFAULT_IMAGE_REPOSITORY.to_string());
+                // The instance starts with its parameter group's `rds.allowed_extensions`.
+                let allowed_extensions = record
+                    .db_parameter_group_name
+                    .as_ref()
+                    .and_then(|group| {
+                        state
+                            .lock()
+                            .db_parameter_groups
+                            .get(&(region.clone(), group.to_ascii_lowercase()))
+                            .and_then(|group| group.parameters.get(pg::ALLOWED_EXTENSIONS_PARAMETER))
+                            .map(|setting| setting.value.clone())
+                    })
+                    .unwrap_or_else(|| pg::EVERY_EXTENSION.to_string());
                 Some(pg::PostgresContainer::start(pg::ContainerSpec {
                     name: pg::container_name(&record.dbi_resource_id),
                     image: pg::image_for(&repository, record.engine_version.as_deref()),
                     master_username: username.clone(),
                     master_password: password,
                     database: record.db_name.clone(),
+                    major_version: pg::major_version(record.engine_version.as_deref()).to_string(),
+                    allowed_extensions,
                 }))
             }
             _ => None,

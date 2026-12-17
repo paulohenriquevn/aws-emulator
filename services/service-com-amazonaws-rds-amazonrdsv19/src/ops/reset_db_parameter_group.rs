@@ -221,6 +221,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // reject a parameter the engine has — and a name the group holds no setting under
         // clears nothing in any case.
         let mut to_clear: Vec<String> = Vec::with_capacity(named.len());
+        // fork: whether `rds.allowed_extensions`, a dynamic parameter, returns to its default
+        // now: in a reset of the whole group, or named with the immediate apply method.
+        let resets_allowed_extensions = reset_all
+            || named.iter().any(|parameter| {
+                parameter.parameter_name.as_deref()
+                    == Some(crate::state::data_plane::postgres_container::ALLOWED_EXTENSIONS_PARAMETER)
+                    && parameter.apply_method.as_deref() == Some("immediate")
+            });
         for parameter in &named {
             let Some(name) = parameter.parameter_name.as_deref() else {
                 return Err(ResetDBParameterGroupError::invalid_parameter_value(
@@ -263,8 +271,23 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        let group_name = group.name.clone();
+        // fork: the instances' PostgreSQL containers take the default back now, with the
+        // store's guard released first.
+        let containers = if resets_allowed_extensions {
+            store.postgres_containers_of_parameter_group(&key.0, &key.1)
+        } else {
+            Vec::new()
+        };
+        drop(store);
+        for container in containers {
+            container.set_allowed_extensions(
+                crate::state::data_plane::postgres_container::EVERY_EXTENSION.to_string(),
+            );
+        }
+
         Ok(ResetDBParameterGroupOutput {
-            db_parameter_group_name: Some(group.name.clone()),
+            db_parameter_group_name: Some(group_name),
         })
     }
 }
