@@ -318,6 +318,15 @@ impl From<CreateAutoScalingGroupErrorModeled> for CreateAutoScalingGroupError {
     }
 }
 
+/// fork: the service principal Amazon EC2 Auto Scaling's default service-linked role is
+/// linked to, and the name AWS publishes for it: AWSServiceRoleForAutoScaling, which "trusts
+/// the following service to assume the role: autoscaling.amazonaws.com" ("Service-linked
+/// roles for Amazon EC2 Auto Scaling", Amazon EC2 Auto Scaling User Guide).
+const SERVICE_LINKED_ROLE_PRINCIPAL: &str = "autoscaling.amazonaws.com";
+
+/// fork: see [`SERVICE_LINKED_ROLE_PRINCIPAL`].
+const SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForAutoScaling";
+
 /// The `CreateAutoScalingGroup` operation.
 ///
 /// Owns the shared engine (the constructor seam) and implements
@@ -589,6 +598,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             launch_template.as_mut(),
             mixed_instances_policy.as_mut(),
         );
+
+        // fork: "By default, Amazon EC2 Auto Scaling uses a service-linked role named
+        // AWSServiceRoleForAutoScaling, which it creates if it does not exist"
+        // (`CreateAutoScalingGroup$ServiceLinkedRoleARN`), and "you must have IAM permissions
+        // to create the service-linked role. Otherwise, the automatic creation fails"
+        // ("Service-linked roles for Amazon EC2 Auto Scaling", Amazon EC2 Auto Scaling User
+        // Guide). So a group that names no role of its own brings the
+        // default one into the account on first use, decided for THIS caller as
+        // `iam:CreateServiceLinkedRole` with `iam:AWSServiceName` = autoscaling.amazonaws.com,
+        // before this store is locked and before the group is stored. The refusal is
+        // `AccessDenied` (403) naming the action and the role ARN, the code a refused
+        // `autoscaling:CreateAutoScalingGroup` reports for a caller without that grant in the
+        // CloudFormation failures users have posted; the model's `ServiceLinkedRoleFailure`
+        // documents a role "not yet ready for use", which is not this case.
+        if input.service_linked_role_arn.is_none() {
+            ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+                &*self.engine,
+                Some(ctx),
+                SERVICE_LINKED_ROLE_PRINCIPAL,
+                SERVICE_LINKED_ROLE_NAME,
+                None,
+            )
+            .map_err(|denied| CreateAutoScalingGroupError::access_denied(denied.message))?;
+        }
 
         let now = ::std::time::SystemTime::now();
         let mut state = state.lock();

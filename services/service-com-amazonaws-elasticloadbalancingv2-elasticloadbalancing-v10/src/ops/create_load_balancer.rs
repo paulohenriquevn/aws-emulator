@@ -484,6 +484,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             listener_arns: Vec::new(),
         };
 
+        // fork: "Elastic Load Balancing creates this role for you when you create a load
+        // balancer", and "for Elastic Load Balancing to create a service-linked role on your
+        // behalf, you must have the required permissions" ("Elastic Load Balancing
+        // service-linked role", Elastic Load Balancing User Guide). So the first create in the
+        // account brings AWSServiceRoleForElasticLoadBalancing in, decided for THIS caller as
+        // `iam:CreateServiceLinkedRole` with `iam:AWSServiceName` =
+        // elasticloadbalancing.amazonaws.com, BEFORE anything of the load balancer is opened
+        // or stored, so a refusal leaves nothing behind. The refusal is `AccessDenied` (403)
+        // naming the action and the role ARN, the error the Red Hat OpenShift Service on AWS
+        // troubleshooting guide quotes for a CreateLoadBalancer whose caller lacks the grant
+        // ("Creating the Elastic Load Balancing (ELB) service-linked role"); the model
+        // declares no error for it. With this service's store not held, as the helper asks.
+        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+            &*self.engine,
+            Some(ctx),
+            crate::state::SERVICE_LINKED_ROLE_PRINCIPAL,
+            crate::state::SERVICE_LINKED_ROLE_NAME,
+            None,
+        )
+        .map_err(|denied| CreateLoadBalancerError::access_denied(denied.message))?;
+
         // The ADDRESS this load balancer answers on, opened BEFORE the store is locked
         // because opening a socket is asynchronous. A family whose traffic this emulator
         // serves gets one and publishes it; any other keeps the name Elastic Load

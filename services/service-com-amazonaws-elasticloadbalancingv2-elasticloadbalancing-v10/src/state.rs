@@ -380,6 +380,17 @@ pub fn duplicate_tag_key_message(key: &str) -> String {
 /// model's `aws.api#service` trait).
 pub const SERVICE_NAMESPACE: &str = "elasticloadbalancing";
 
+/// fork: the service principal Elastic Load Balancing's service-linked role is linked to,
+/// and the name AWS publishes for that role: "Elastic Load Balancing uses the service-linked
+/// role named AWSServiceRoleForElasticLoadBalancing", which "trusts the
+/// elasticloadbalancing.amazonaws.com service to assume the role" ("Elastic Load Balancing
+/// service-linked role", Elastic Load Balancing User Guide). The role serves every load
+/// balancer type, Classic included, so the Classic crate names these too.
+pub const SERVICE_LINKED_ROLE_PRINCIPAL: &str = "elasticloadbalancing.amazonaws.com";
+
+/// fork: see [`SERVICE_LINKED_ROLE_PRINCIPAL`].
+pub const SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForElasticLoadBalancing";
+
 /// The region this request was signed for, which is the region every ARN and DNS
 /// name minted while serving it belongs to.
 pub fn request_region(ctx: &smithy_server_runtime::OperationContext<'_>) -> String {

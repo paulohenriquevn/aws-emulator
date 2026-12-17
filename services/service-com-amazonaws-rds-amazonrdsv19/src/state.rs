@@ -2844,6 +2844,47 @@ pub fn parse_rds_resource_arn(value: &str) -> Option<RdsResourceArn<'_>> {
     })
 }
 
+/// fork: the service principal Amazon RDS's service-linked role is linked to, and the name
+/// AWS publishes for it: AWSServiceRoleForRDS, which trusts rds.amazonaws.com to assume it
+/// ("Using service-linked roles for Amazon RDS", Amazon RDS User Guide; "Using
+/// service-linked roles for Amazon Aurora", Amazon Aurora User Guide).
+pub const SERVICE_LINKED_ROLE_PRINCIPAL: &str = "rds.amazonaws.com";
+
+/// fork: see [`SERVICE_LINKED_ROLE_PRINCIPAL`].
+pub const SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForRDS";
+
+/// fork: the message Amazon RDS answers a create with when its caller may not create the
+/// service-linked role, as the Aurora User Guide quotes it ("Using service-linked roles for
+/// Amazon Aurora": "If you encounter the following error message: Unable to create the
+/// resource. Verify that you have permission to create service linked role. Otherwise wait
+/// and try again later.").
+pub const SERVICE_LINKED_ROLE_REFUSAL: &str = "Unable to create the resource. Verify that you have \
+     permission to create service linked role. Otherwise wait and try again later.";
+
+/// fork: bring AWSServiceRoleForRDS into the account on its first DB instance or DB cluster,
+/// deciding `iam:CreateServiceLinkedRole` for the caller of `ctx` (IAM's
+/// `ensure_service_linked_role`, the one first-use creation every service shares). Call it
+/// with this store NOT held. `Err` is the refusal's message
+/// ([`SERVICE_LINKED_ROLE_REFUSAL`]); IAM's own wording, which names the caller, the action
+/// and the role ARN, is logged beside it.
+pub fn ensure_rds_service_linked_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+) -> Result<(), String> {
+    ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+        engine,
+        Some(ctx),
+        SERVICE_LINKED_ROLE_PRINCIPAL,
+        SERVICE_LINKED_ROLE_NAME,
+        None,
+    )
+    .map(|_| ())
+    .map_err(|denied| {
+        ::tracing::info!(refusal = %denied.message, "the service-linked role was not created");
+        SERVICE_LINKED_ROLE_REFUSAL.to_string()
+    })
+}
+
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
 ///
 /// Answer `None` with a modelled server error, never with a fresh engine.

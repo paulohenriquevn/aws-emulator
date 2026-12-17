@@ -484,6 +484,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // endpoint map, so the two always name the same instance.
         let key = (region.clone(), identifier.clone());
 
+        // fork: "When you create a DB instance, Amazon RDS creates the service-linked role for
+        // you" ("Using service-linked roles for Amazon RDS", Amazon RDS User Guide):
+        // AWSServiceRoleForRDS, linked to rds.amazonaws.com. The caller must be allowed
+        // `iam:CreateServiceLinkedRole` for it, which the Amazon Aurora User Guide's statement
+        // scopes with `iam:AWSServiceName` = rds.amazonaws.com, so the decision is made for THIS caller,
+        // with this store not held and before anything of the instance is stored or started.
+        // The refusal carries the message the Aurora User Guide documents for it ("Using
+        // service-linked roles for Amazon Aurora"); no error code is documented and the model
+        // declares no access-denied error, so it is this crate's `AccessDenied` (403)
+        // ([`crate::state::ensure_rds_service_linked_role`]).
+        crate::state::ensure_rds_service_linked_role(&*self.engine, ctx)
+            .map_err(CreateDBInstanceError::access_denied)?;
+
         // Everything this create decides from the STORE is decided here, under the state
         // lock, and the lock is released at the end of this block: the engine endpoint
         // below is opened asynchronously, and a state guard cannot be held across an

@@ -744,6 +744,15 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 .unwrap_or_else(|| crate::state::DEFAULT_DB_SUBNET_GROUP.to_string()),
         );
         let key = (region.clone(), identifier.clone());
+        // fork: the account's first DB cluster brings AWSServiceRoleForRDS in, as the first DB
+        // instance does: "When you create a DB cluster, Amazon Aurora creates the
+        // service-linked role for you" ("Using service-linked roles for Amazon Aurora", Amazon
+        // Aurora User Guide). Decided for THIS caller as `iam:CreateServiceLinkedRole` with
+        // `iam:AWSServiceName` = rds.amazonaws.com, with this store not held and before
+        // anything of the cluster is stored; refused with this crate's `AccessDenied` (403),
+        // for the reason `CreateDBInstance` gives.
+        crate::state::ensure_rds_service_linked_role(&*self.engine, ctx)
+            .map_err(CreateDBClusterError::access_denied)?;
         // What this create is REFUSED for, and what resolving the request's references
         // produced, decided under the store's guard — which is then released, because
         // minting the managed master user secret below is a call to another service of

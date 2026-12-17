@@ -2111,6 +2111,83 @@ pub fn insert_service_linked_role(
     role
 }
 
+/// fork: bring the service-linked role `role_name`, linked to `service_principal`, into
+/// the account the first time a SERVICE needs it, as AWS does for the services that create
+/// their role when their first resource is created ("Create a service-linked role", IAM
+/// User Guide). Amazon EC2 Auto
+/// Scaling, Elastic Load Balancing, Amazon EKS, Amazon RDS, Amazon ElastiCache and
+/// Application Auto Scaling each document creating theirs on the create of their first
+/// resource ("Service-linked roles for Amazon EC2 Auto Scaling", "Elastic Load Balancing
+/// service-linked role", "Using roles for Amazon EKS clusters", "Using service-linked
+/// roles for Amazon RDS", "Using Service-Linked Roles for Amazon ElastiCache").
+///
+/// The ONE function every such service calls, with ITS OWN store NOT held (this takes
+/// IAM's). It answers `Ok(None)` and checks nothing when the account already holds a role
+/// under `role_name`, so only the first create pays for it; `Ok(None)` too when this
+/// emulator holds no IAM store, or when the account is at its role quota
+/// ([`MAX_ROLES_PER_ACCOUNT`]), where the role is left uncreated rather than failing the
+/// service's own create. Otherwise it writes the role through
+/// [`insert_service_linked_role`], so the record cannot differ from the one
+/// `CreateServiceLinkedRole` writes, attaches `attached_policy_arn` beside the policy that
+/// helper attaches (a service whose policy is not in [`SERVICE_LINKED_ROLE_POLICIES`]),
+/// and answers the role written.
+///
+/// AUTHORIZATION: with `ctx`, the request of the service's own create, the CALLER of that
+/// create must be allowed `iam:CreateServiceLinkedRole` on the role's ARN, decided as
+/// `CreateServiceLinkedRole` decides it, `iam:AWSServiceName` included
+/// ([`authorization::authorize_service_linked_role`]): "For Elastic Load Balancing to
+/// create a service-linked role on your behalf, you must have the required permissions"
+/// ("Elastic Load Balancing service-linked role"), and "you must have IAM permissions to
+/// create the service-linked role. Otherwise, the automatic creation fails"
+/// ("Service-linked roles for Amazon EC2 Auto Scaling"). A credential this account holds
+/// no identity for (the emulator's published credential) is allowed, as it is for every
+/// IAM decision.
+/// The refusal names the role by its ARN. Call it BEFORE the service creates its own
+/// resource, so a refusal leaves nothing behind. `None` skips the decision.
+pub fn ensure_service_linked_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: Option<&::smithy_server_runtime::OperationContext<'_>>,
+    service_principal: &str,
+    role_name: &str,
+    attached_policy_arn: Option<&str>,
+) -> Result<Option<Role>, crate::scaffolded::AccessDenied> {
+    let Some(state) = service_state(engine) else {
+        return Ok(None);
+    };
+    let key = name_key(role_name);
+    let mut store = state.lock();
+    if store.roles.contains_key(&key) {
+        return Ok(None);
+    }
+    if let Some(ctx) = ctx {
+        let arn = role_arn(&service_linked_role_path(service_principal), role_name);
+        authorization::authorize_service_linked_role(
+            &store,
+            ctx,
+            &arn,
+            &arn,
+            service_principal,
+        )?;
+    }
+    if store.roles.len() >= MAX_ROLES_PER_ACCOUNT {
+        return Ok(None);
+    }
+    let role = insert_service_linked_role(&mut store, service_principal, role_name, None);
+    if let Some(policy_arn) = attached_policy_arn {
+        store
+            .role_attached_policies
+            .entry(key)
+            .or_default()
+            .insert(policy_arn.to_string());
+    }
+    ::tracing::debug!(
+        service_principal = %service_principal,
+        role_arn = %role.arn,
+        "the service-linked role was created on the service's first use"
+    );
+    Ok(Some(role))
+}
+
 /// What every `DeletionTaskId` starts with: the fixed head of the format
 /// `DeleteServiceLinkedRole$DeletionTaskId` documents the identifier is returned in,
 /// `task/aws-service-role/<service-principal-name>/<role-name>/<task-uuid>`. Its second
