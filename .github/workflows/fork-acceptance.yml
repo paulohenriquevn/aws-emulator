@@ -564,8 +564,8 @@ jobs:
           cache-dependency-path: fork/eks-provisioner/go.sum
 
       - name: Copy the ECR Public images to GHCR
-        # The pod identity webhook image the clusters run and the AWS CLI image of the IRSA
-        # probe (fork/ci/images.env). The login is also what the pull in
+        # The pod identity webhook image the clusters run, the AWS CLI image of the IRSA
+        # probe and the EBS CSI driver's images (fork/ci/images.env). The login is also what the pull in
         # fork/eks-provisioner/e2e.sh authenticates with.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -577,8 +577,17 @@ jobs:
           . fork/ci/images.env
           webhook=$(fork/ci/mirror-image.sh "$WEBHOOK_SOURCE" "$WEBHOOK_COPY")
           aws_cli=$(fork/ci/mirror-image.sh "$AWS_CLI_PIN" "$COPIES/aws-cli")
-          echo "POD_IDENTITY_WEBHOOK_IMAGE=$webhook" >>"$GITHUB_ENV"
-          echo "AWS_CLI_PULL=$aws_cli" >>"$GITHUB_ENV"
+          # The EBS CSI driver chart's images, which e2e-volumes.sh pulls as
+          # $ECR_PUBLIC_COPIES/<name>:<tag>@<digest>.
+          for pin in $EBS_CSI_PINS; do
+            name=${pin%%:*}
+            fork/ci/mirror-image.sh "$pin" "$COPIES/${name##*/}" >/dev/null
+          done
+          {
+            echo "POD_IDENTITY_WEBHOOK_IMAGE=$webhook"
+            echo "AWS_CLI_PULL=$aws_cli"
+            echo "ECR_PUBLIC_COPIES=$COPIES"
+          } >>"$GITHUB_ENV"
 
       - name: Unit tests
         working-directory: fork/eks-provisioner

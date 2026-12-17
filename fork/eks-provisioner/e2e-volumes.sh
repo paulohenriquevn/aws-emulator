@@ -38,6 +38,19 @@ done
 for manifest in rbac-snapshot-controller setup-snapshot-controller; do
   kubectl apply -f "$SNAPSHOTTER/deploy/kubernetes/snapshot-controller/$manifest.yaml" >>"$LOG"
 done
+# The chart's images come from ECR Public, pinned by digest in fork/ci/images.env, and are
+# loaded into the nodes before the chart runs. ECR_PUBLIC_COPIES names where the host pulls
+# them from, which in CI is the GHCR owner that holds a copy of each, because ECR Public
+# throttles GitHub's runners.
+[[ $EBS_CSI_PINS == *"/aws-ebs-csi-driver:v1.${EBS_CSI_CHART_VERSION#2.}@"* ]] ||
+  fail "fork/ci/images.env does not pin the driver image of the chart $EBS_CSI_CHART_VERSION"
+for pin in $EBS_CSI_PINS; do
+  image=${pin%@*}
+  pull=$pin
+  [[ -z ${ECR_PUBLIC_COPIES:-} ]] || pull=$ECR_PUBLIC_COPIES/${pin##*/}
+  preload_image "$image" "$pull"
+done
+say "the EBS CSI driver images are loaded into the nodes"
 helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
   --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
   --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
@@ -48,6 +61,7 @@ helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI
   kubectl -n kube-system get pods -o wide
   kubectl -n kube-system describe pods -l app.kubernetes.io/name=aws-ebs-csi-driver | tail -n 60
   kubectl -n kube-system logs -l app.kubernetes.io/name=aws-ebs-csi-driver -c ebs-plugin --tail 40 || true
+  kubectl -n kube-system get events --sort-by=.lastTimestamp | tail -n 30
   fail "the EBS CSI driver did not become ready"
 }
 say "the EBS CSI driver chart $EBS_CSI_CHART_VERSION runs"
