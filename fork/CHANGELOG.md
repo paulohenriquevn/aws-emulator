@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 ### Added
 - EC2 `CreateVolume` accepts a `SnapshotId`: the volume takes the snapshot's size unless the request asks for a larger one, and the encryption state and KMS key of an encrypted snapshot. It used to answer `InvalidSnapshot.NotFound` for every snapshot. A snapshot that has not completed is refused with `IncorrectState`. The volume's data is not copied
 - The CloudFront KeyValueStore data plane (`cloudfront-keyvaluestore`) is mounted: `DescribeKeyValueStore`, `GetKey`, `PutKey` with its `If-Match` check, `DeleteKey`, `UpdateKeys` and `ListKeys` serve the stores CloudFront `CreateKeyValueStore` creates, so an SDK or the AWS CLI can read and write keys a CloudFront Function reads
@@ -135,7 +137,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.3.1...v0.4.0
