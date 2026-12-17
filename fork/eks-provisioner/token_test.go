@@ -128,10 +128,21 @@ func TestAPolicyWithoutAClusterRoleIsRefused(t *testing.T) {
 }
 
 func TestAnEKSVersionWithoutANodeImageIsRefusedWithTheSupportedOnes(t *testing.T) {
-	_, err := nodeImage("1.36")
+	_, err := nodeImage("1.38")
 
 	if err == nil || !strings.Contains(err.Error(), "1.35") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestEveryKubernetesVersionTheEKSAPIDefaultsToOrOffersNewestRunsInKind(t *testing.T) {
+	// The EKS API's default version (1.36) and the newest one its calendar offers (1.37).
+	for _, version := range []string{"1.36", "1.37"} {
+		image, err := nodeImage(version)
+
+		if err != nil || !strings.HasPrefix(image, "kindest/node:v"+version+".") || !strings.Contains(image, "@sha256:") {
+			t.Errorf("%s: got %q %v", version, image, err)
+		}
 	}
 }
 
