@@ -166,6 +166,9 @@ jobs:
           -p aws-emulator-fork-iam-gate
           -p aws-emulator-fork-router --test iam_enforcement
 
+      - name: Services create their service-linked role on first use
+        run: cargo test -p aws-emulator-fork-router --test service_linked_roles_on_first_use
+
       - name: A CloudFront key value store is read and written over SigV4A
         run: cargo test -p aws-emulator-fork-router --test cloudfront_key_value_store
 
@@ -589,8 +592,9 @@ jobs:
         run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/bin/eks-provisioner" .
 
       - name: Install kind
+        # The release the provisioner is built with (fork/eks-provisioner/go.mod).
         run: |
-          curl -sSfLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
+          curl -sSfLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           chmod +x kind
           sudo mv kind /usr/local/bin/kind
 

@@ -4594,6 +4594,26 @@ macro_rules! callback_client {
     }};
 }
 
+/// fork: the service principal of the service-linked role Amazon EKS creates with an
+/// account's first cluster, and the name AWS publishes for it: "Amazon EKS uses the
+/// service-linked role named AWSServiceRoleForAmazonEKS", which "trusts the following
+/// services to assume the role: eks.amazonaws.com" ("Using roles for Amazon EKS clusters",
+/// Amazon EKS User Guide).
+pub const CLUSTER_SERVICE_LINKED_ROLE_PRINCIPAL: &str = "eks.amazonaws.com";
+
+/// fork: see [`CLUSTER_SERVICE_LINKED_ROLE_PRINCIPAL`].
+pub const CLUSTER_SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForAmazonEKS";
+
+/// fork: the service principal of the service-linked role Amazon EKS creates with an
+/// account's first managed node group, and its published name: "Amazon EKS uses the
+/// service-linked role named AWSServiceRoleForAmazonEKSNodegroup", which trusts
+/// "eks-nodegroup.amazonaws.com" ("Using roles for Amazon EKS node groups", Amazon EKS
+/// User Guide).
+pub const NODEGROUP_SERVICE_LINKED_ROLE_PRINCIPAL: &str = "eks-nodegroup.amazonaws.com";
+
+/// fork: see [`NODEGROUP_SERVICE_LINKED_ROLE_PRINCIPAL`].
+pub const NODEGROUP_SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForAmazonEKSNodegroup";
+
 // ---------------------------------------------------------------------------
 // The slices of this module that live in files of their own, under `state/`.
 //

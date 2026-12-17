@@ -1011,34 +1011,32 @@ pub fn service_linked_role_policy_arn(service_namespace: &str) -> Option<String>
 /// Call it with THIS service's store NOT held: it takes IAM's. It does nothing when this
 /// emulator holds no IAM store, when the account already holds the role, or when the account
 /// is at IAM's own role quota, where a create would have been refused too.
+///
+/// fork: the work is IAM's `ensure_service_linked_role`, the one first-use creation every
+/// service shares. It is called WITHOUT the request, so the caller's
+/// `iam:CreateServiceLinkedRole` is not decided here, as before.
 pub fn ensure_service_linked_role<Eng: Send + Sync + 'static>(
     engine: &Eng,
     service_namespace: &str,
 ) {
     use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam;
 
-    let Some(store) = iam::service_state(engine) else {
-        return;
-    };
     let role_name = service_linked_role_name(service_namespace);
-    let key = iam::name_key(&role_name);
-    let mut store = store.lock();
-    if store.roles.contains_key(&key) || store.roles.len() >= iam::MAX_ROLES_PER_ACCOUNT {
-        return;
-    }
     let principal = service_linked_role_principal(service_namespace);
-    let role = iam::insert_service_linked_role(&mut store, &principal, &role_name, None);
-    ::tracing::debug!(
-        service_namespace = %service_namespace,
-        role_arn = %role.arn,
-        "the service-linked role this namespace is scaled through was created"
-    );
-    if let Some(policy_arn) = service_linked_role_policy_arn(service_namespace) {
-        store
-            .role_attached_policies
-            .entry(key)
-            .or_default()
-            .insert(policy_arn);
+    let policy_arn = service_linked_role_policy_arn(service_namespace);
+    // Without a request there is no decision to refuse, so the answer is never `Err`.
+    if let Ok(Some(role)) = iam::ensure_service_linked_role(
+        engine,
+        None,
+        &principal,
+        &role_name,
+        policy_arn.as_deref(),
+    ) {
+        ::tracing::debug!(
+            service_namespace = %service_namespace,
+            role_arn = %role.arn,
+            "the service-linked role this namespace is scaled through was created"
+        );
     }
 }
 

@@ -301,12 +301,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 crate::state::MAX_PARAMETERS_PER_GROUP
             )));
         }
+        // fork: `rds.allowed_extensions` is dynamic, so a change applied immediately reaches
+        // the PostgreSQL containers of the instances in this group now, with the store's
+        // guard released first.
+        let allowed_extensions = settings
+            .iter()
+            .find(|(name, setting)| {
+                name == crate::state::data_plane::postgres_container::ALLOWED_EXTENSIONS_PARAMETER
+                    && setting.apply_method == "immediate"
+            })
+            .map(|(_, setting)| setting.value.clone());
         for (name, setting) in settings {
             group.parameters.insert(name, setting);
         }
+        let group_name = group.name.clone();
+        let containers = match allowed_extensions {
+            Some(_) => store.postgres_containers_of_parameter_group(&key.0, &key.1),
+            None => Vec::new(),
+        };
+        drop(store);
+        if let Some(value) = allowed_extensions {
+            for container in containers {
+                container.set_allowed_extensions(value.clone());
+            }
+        }
 
         Ok(ModifyDBParameterGroupOutput {
-            db_parameter_group_name: Some(group.name.clone()),
+            db_parameter_group_name: Some(group_name),
         })
     }
 }

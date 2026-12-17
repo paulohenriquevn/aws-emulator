@@ -581,6 +581,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             }
         }
 
+        // fork: "When you create a cluster in the AWS Management Console, the AWS CLI, or the
+        // AWS API, Amazon EKS creates the service-linked role for you" ("Using roles for
+        // Amazon EKS clusters", Amazon EKS User Guide), AWSServiceRoleForAmazonEKS, linked to
+        // eks.amazonaws.com, and "you must configure permissions to allow an IAM entity ... to
+        // create ... a service-linked role" (same page). So the account's first cluster brings
+        // the role in, decided for THIS caller as `iam:CreateServiceLinkedRole` with
+        // `iam:AWSServiceName` = eks.amazonaws.com, once the request is known to be
+        // acceptable and before the cluster or any of its EC2 resources is created, so a
+        // refusal leaves nothing behind. The refusal is this service's modelled
+        // `AccessDeniedException` (403) naming the action and the role ARN; AWS documents no
+        // other shape for it. No store is held here.
+        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+            &*self.engine,
+            Some(ctx),
+            state::CLUSTER_SERVICE_LINKED_ROLE_PRINCIPAL,
+            state::CLUSTER_SERVICE_LINKED_ROLE_NAME,
+            None,
+        )
+        .map_err(|denied| access_denied(denied.message))?;
+
         // Everything the record carries is computed from the request, the account and
         // the clock — nothing in it is read out of the store — so it is built BEFORE the
         // store is locked. The refusals the store decides, and the insert, then happen

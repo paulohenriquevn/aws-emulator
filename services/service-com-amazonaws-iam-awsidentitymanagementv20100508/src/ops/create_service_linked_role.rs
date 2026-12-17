@@ -269,12 +269,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // may not, never which names the account already holds. The decision is made on
         // the ARN the role WOULD carry, and the refusal names it as the create names it.
         // Nothing is created when it refuses.
-        crate::state::authorization::authorize_named(
+        //
+        // fork: the decision carries `iam:AWSServiceName`, the request's `AWSServiceName`,
+        // so a grant scoped with `"StringEquals": {"iam:AWSServiceName": "<principal>"}`
+        // (the form each service's "Using service-linked roles" page documents) permits
+        // exactly the services it names.
+        crate::state::authorization::authorize_service_linked_role(
             &store,
             ctx,
-            crate::state::authorization::CREATE_SERVICE_LINKED_ROLE,
             &crate::state::role_arn(&path, &role_name),
             &format!("role {role_name}"),
+            &input.aws_service_name,
         )?;
 
         // IAM entity names are unique within the account and "are not

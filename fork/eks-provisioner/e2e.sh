@@ -40,7 +40,7 @@ REGION=us-east-1
 CLUSTER=e2e
 NODEGROUP=workers
 NODEGROUP_SIZE=2
-VERSION=1.34
+VERSION=1.37
 EMULATOR_NETWORK=aws-emulator-e2e
 EMULATOR_CIDR=172.30.0.0/16
 GATEWAY=172.30.0.1
@@ -161,25 +161,28 @@ IRSA_ROLE=$(aws iam create-role --role-name "$CLUSTER-irsa" --query Role.Arn --o
   jq -cn --arg provider "$PROVIDER" --arg federated "arn:aws:iam::$ACCOUNT:oidc-provider/$PROVIDER" \
     '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{Federated:$federated},Action:"sts:AssumeRoleWithWebIdentity",
       Condition:{StringEquals:{($provider+":sub"):"system:serviceaccount:irsa:irsa-probe",($provider+":aud"):"sts.amazonaws.com"}}}]}')")
-# The probe's image is pulled once by the host, by digest, and loaded into every node, so no
-# node asks ECR Public for it. Docker pulls by repository@digest, without the tag, and the
-# image is then tagged with the name the pod uses.
-probe_pull=${AWS_CLI_PULL%@*}
-probe_pull=${probe_pull%:*}@${AWS_CLI_PULL##*@}
-for attempt in 1 2 3 4 5; do
-  docker pull -q "$probe_pull" >>"$LOG" 2>&1 && break
-  [[ $attempt == 5 ]] && fail "pulling $probe_pull; see $LOG"
-  say "pulling $probe_pull failed (attempt $attempt), retrying"
-  sleep $((attempt * 15))
-done
-docker tag "$probe_pull" "$AWS_CLI_IMAGE" >>"$LOG" 2>&1 || fail "tagging $probe_pull as $AWS_CLI_IMAGE; see $LOG"
-# Imported with the node's own platform only: the host's Docker holds only its own platform
-# of a multi-platform image.
-node_platform=linux/$(docker version -f '{{.Server.Arch}}')
-for node in $(kind get nodes --name "eks-$REGION-$CLUSTER"); do
-  docker save "$AWS_CLI_IMAGE" | docker exec -i "$node" ctr --namespace=k8s.io images import --platform "$node_platform" \
-    --digests --snapshotter=overlayfs - >>"$LOG" 2>&1 || fail "loading $AWS_CLI_IMAGE into the node $node; see $LOG"
-done
+# preload_image <image the pods run> <registry/repository:tag@digest to pull it by>
+# The host pulls the image once, by digest, and loads it into every node, so no node asks ECR
+# Public for it. Docker pulls by repository@digest, without the tag, and the image is then
+# tagged with the name the pods use. Imported with the node's own platform only: the host's
+# Docker holds only its own platform of a multi-platform image.
+preload_image() {
+  local image=$1 pull=${2%@*} attempt node node_platform
+  pull=${pull%:*}@${2##*@}
+  for attempt in 1 2 3 4 5; do
+    docker pull -q "$pull" >>"$LOG" 2>&1 && break
+    [[ $attempt == 5 ]] && fail "pulling $pull; see $LOG"
+    say "pulling $pull failed (attempt $attempt), retrying"
+    sleep $((attempt * 15))
+  done
+  docker tag "$pull" "$image" >>"$LOG" 2>&1 || fail "tagging $pull as $image; see $LOG"
+  node_platform=linux/$(docker version -f '{{.Server.Arch}}')
+  for node in $(kind get nodes --name "eks-$REGION-$CLUSTER"); do
+    docker save "$image" | docker exec -i "$node" ctr --namespace=k8s.io images import --platform "$node_platform" \
+      --digests --snapshotter=overlayfs - >>"$LOG" 2>&1 || fail "loading $image into the node $node; see $LOG"
+  done
+}
+preload_image "$AWS_CLI_IMAGE" "$AWS_CLI_PULL"
 say "the probe image is loaded into the nodes"
 kubectl create namespace irsa >>"$LOG"
 kubectl -n irsa create serviceaccount irsa-probe >>"$LOG"

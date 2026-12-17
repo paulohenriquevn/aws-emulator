@@ -484,6 +484,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // endpoint map, so the two always name the same instance.
         let key = (region.clone(), identifier.clone());
 
+        // fork: "When you create a DB instance, Amazon RDS creates the service-linked role for
+        // you" ("Using service-linked roles for Amazon RDS", Amazon RDS User Guide):
+        // AWSServiceRoleForRDS, linked to rds.amazonaws.com. The caller must be allowed
+        // `iam:CreateServiceLinkedRole` for it, which the Amazon Aurora User Guide's statement
+        // scopes with `iam:AWSServiceName` = rds.amazonaws.com, so the decision is made for THIS caller,
+        // with this store not held and before anything of the instance is stored or started.
+        // The refusal carries the message the Aurora User Guide documents for it ("Using
+        // service-linked roles for Amazon Aurora"); no error code is documented and the model
+        // declares no access-denied error, so it is this crate's `AccessDenied` (403)
+        // ([`crate::state::ensure_rds_service_linked_role`]).
+        crate::state::ensure_rds_service_linked_role(&*self.engine, ctx)
+            .map_err(CreateDBInstanceError::access_denied)?;
+
         // Everything this create decides from the STORE is decided here, under the state
         // lock, and the lock is released at the end of this block: the engine endpoint
         // below is opened asynchronously, and a state guard cannot be held across an
@@ -975,12 +988,27 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                     .ok()
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| pg::DEFAULT_IMAGE_REPOSITORY.to_string());
+                // The instance starts with its parameter group's `rds.allowed_extensions`.
+                let allowed_extensions = record
+                    .db_parameter_group_name
+                    .as_ref()
+                    .and_then(|group| {
+                        state
+                            .lock()
+                            .db_parameter_groups
+                            .get(&(region.clone(), group.to_ascii_lowercase()))
+                            .and_then(|group| group.parameters.get(pg::ALLOWED_EXTENSIONS_PARAMETER))
+                            .map(|setting| setting.value.clone())
+                    })
+                    .unwrap_or_else(|| pg::EVERY_EXTENSION.to_string());
                 Some(pg::PostgresContainer::start(pg::ContainerSpec {
                     name: pg::container_name(&record.dbi_resource_id),
                     image: pg::image_for(&repository, record.engine_version.as_deref()),
                     master_username: username.clone(),
                     master_password: password,
                     database: record.db_name.clone(),
+                    major_version: pg::major_version(record.engine_version.as_deref()).to_string(),
+                    allowed_extensions,
                 }))
             }
             _ => None,

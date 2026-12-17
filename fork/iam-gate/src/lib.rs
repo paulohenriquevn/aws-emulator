@@ -7,16 +7,22 @@
 //! request authentication and asks the caller's identity-based policies whether they allow
 //! `<service prefix>:<operation>`.
 //!
-//! What is simulated: the gate names the resource a request addresses where it knows how
-//! ([`resource_of`]): for ECR, the repository the request body names (`repositoryName`,
-//! with `registryId` as its account), the `resourceArn` of a tagging call, and `*` for
-//! `GetAuthorizationToken`, which acts on no resource. For such a request a statement
-//! counts only when its `Resource` or `NotResource` covers that ARN, as on AWS, so an
-//! `Allow` scoped to `repository/team-*` does not allow a repository outside it. The
-//! values a request's condition keys would take are not known, so an `Allow` counts
-//! whatever its `Condition` says and a `Deny` with a `Condition` is not applied.
+//! What is simulated: for EC2, ECR, EKS, ElastiCache, KMS, CloudWatch Logs, RDS and S3 the
+//! gate names the resources a request addresses ([`resources::resolve`]), from the resource
+//! types the AWS Service Authorization Reference lists for the action and the ARN formats it
+//! gives them, filled from the request: the repository an ECR body names, the cluster of an
+//! EKS route, the bucket and key of an S3 address, the key a KMS `KeyId` names (an alias read
+//! through the KMS store), the `DBInstanceIdentifier` of an RDS form, and so on. An action
+//! the reference lists no resource type for is decided against `*`. For such a request a
+//! statement counts only when its `Resource` or `NotResource` covers the ARN, and every ARN
+//! the request names must be allowed, as on AWS, so an `Allow` scoped to
+//! `repository/team-*` does not allow a repository outside it. The values a request's
+//! condition keys would take are not known, so an `Allow` counts whatever its `Condition`
+//! says and a `Deny` with a `Condition` is not applied.
 //!
-//! For every other request the decision is made on the ACTION alone: an `Allow` statement
+//! For every other request (another service, or a request naming a resource the gate cannot
+//! build the ARN of, logged at debug level with the reason) the decision is made on the
+//! ACTION alone: an `Allow` statement
 //! counts for every action it names, whatever its `Resource`, `NotResource` and `Condition`
 //! say, and a `Deny` statement counts only when it applies to every resource
 //! (`"Resource": "*"`) without a condition. That catches an action missing from a role's
@@ -34,9 +40,14 @@ use std::time::SystemTime;
 
 use ::emulator_server::{CredentialStore, Denied};
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
+use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
 use ::service_common::iam_authorization::{self as iam, Decision};
 use serde_json::Value;
+
+pub mod resources;
+
+pub use resources::{KeyDirectory, Resources};
 
 /// The variable that turns the gate on.
 pub const ENFORCE_ENV: &str = "EMULATOR_IAM_ENFORCE";
@@ -49,7 +60,7 @@ pub fn enforce_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true"))
 }
 
-/// The gate, over the engine whose IAM and STS stores it reads.
+/// The gate, over the engine whose IAM, STS and KMS stores it reads.
 pub struct IamGate {
     engine: Arc<engine::InMemoryEngine>,
 }
@@ -138,33 +149,6 @@ fn s3_action(operation: &str) -> &str {
         "DeleteBucketOwnershipControls" => "PutBucketOwnershipControls",
         other => other,
     }
-}
-
-/// The resource a request addresses, as an ARN, where this gate knows how to name it (see
-/// the module docs), or `None`, which leaves the request to be decided on its action alone.
-/// `region` is the Region the request was signed for and `account` the caller's account.
-pub fn resource_of(signing_name: &str, operation: &str, body: &[u8], region: &str, account: &str) -> Option<String> {
-    match signing_name {
-        "ecr" => ecr_resource(operation, body, region, account),
-        _ => None,
-    }
-}
-
-/// The resource of an ECR call (Service Authorization Reference, "Actions defined by Amazon
-/// Elastic Container Registry"): the repository a call naming one acts on, the ARN a tagging
-/// call names, and `*` for `GetAuthorizationToken`, the one action of the registry the gate
-/// knows to take no resource. A call naming several repositories or none is `None`.
-fn ecr_resource(operation: &str, body: &[u8], region: &str, account: &str) -> Option<String> {
-    if operation == "GetAuthorizationToken" {
-        return Some("*".to_string());
-    }
-    let input: Value = serde_json::from_slice(body).ok()?;
-    if let Some(arn) = input.get("resourceArn").and_then(Value::as_str) {
-        return Some(arn.to_string());
-    }
-    let repository = input.get("repositoryName").and_then(Value::as_str)?;
-    let registry = input.get("registryId").and_then(Value::as_str).unwrap_or(account);
-    Some(format!("arn:aws:ecr:{region}:{registry}:repository/{repository}"))
 }
 
 /// The Region of the SigV4 credential scope in the `Authorization` header
@@ -348,6 +332,31 @@ fn decide(caller: &Caller, action: &str, resource: Option<&str>) -> Result<(), S
     Ok(())
 }
 
+/// Whether `caller`'s documents allow `action` on every resource the request names, or on the
+/// action alone when the request's resources are not resolved.
+fn decide_resources(caller: &Caller, action: &str, resources: &Resources) -> Result<(), String> {
+    match resources {
+        Resources::Named(arns) if !arns.is_empty() => arns
+            .iter()
+            .try_for_each(|arn| decide(caller, action, Some(arn.as_str())).map_err(|reason| format!("{reason} on {arn}"))),
+        _ => decide(caller, action, None),
+    }
+}
+
+impl KeyDirectory for IamGate {
+    /// The key the KMS store resolves `identifier` to in `region`, as KMS itself resolves a
+    /// `KeyId`.
+    fn key_arn(&self, region: &str, identifier: &str) -> Option<String> {
+        let kms = kms_store::service_state(&*self.engine)?;
+        let store = kms.lock();
+        let arn = match store.resolve(region, identifier) {
+            kms_store::KeyRef::Found(key) => Some(key.arn.clone()),
+            _ => None,
+        };
+        arn
+    }
+}
+
 impl ::smithy_server_runtime::RequestAuthorizer for IamGate {
     fn authorize(
         &self,
@@ -369,12 +378,18 @@ impl ::smithy_server_runtime::RequestAuthorizer for IamGate {
             tracing::warn!(%action, "refused: the session credential has expired");
             return Err(refusal(signing_name));
         };
-        let resource = match (signing_region(&parts.headers), account_of(&caller.arn)) {
-            (Some(region), Some(account)) => resource_of(signing_name, operation, body, &region, account),
-            _ => None,
+        if caller.administrator {
+            return Ok(());
+        }
+        let resources = match (signing_region(&parts.headers), account_of(&caller.arn)) {
+            (Some(region), Some(account)) => resources::resolve(&action, operation, parts, body, &region, account, self),
+            _ => Resources::Unresolved("the request's Region or the caller's account is not known".to_string()),
         };
-        decide(&caller, &action, resource.as_deref()).map_err(|reason| {
-            tracing::warn!(principal = %caller.arn, %action, resource = resource.as_deref().unwrap_or("(action level)"), %reason, "refused by EMULATOR_IAM_ENFORCE");
+        if let Resources::Unresolved(reason) = &resources {
+            tracing::debug!(principal = %caller.arn, %action, %reason, "decided on the action alone: the request's resources are not named");
+        }
+        decide_resources(&caller, &action, &resources).map_err(|reason| {
+            tracing::warn!(principal = %caller.arn, %action, ?resources, %reason, "refused by EMULATOR_IAM_ENFORCE");
             refusal(signing_name)
         })
     }
@@ -478,20 +493,28 @@ mod tests {
     }
 
     #[test]
-    fn an_ecr_call_names_the_repository_its_body_names() {
-        let body = br#"{"repositoryName":"acme-tenants/web"}"#;
-        assert_eq!(
-            resource_of("ecr", "CreateRepository", body, "us-east-1", "111122223333").as_deref(),
-            Some("arn:aws:ecr:us-east-1:111122223333:repository/acme-tenants/web")
-        );
-        let elsewhere = br#"{"repositoryName":"web","registryId":"444455556666"}"#;
-        assert_eq!(
-            resource_of("ecr", "DescribeImages", elsewhere, "eu-west-1", "111122223333").as_deref(),
-            Some("arn:aws:ecr:eu-west-1:444455556666:repository/web")
-        );
-        assert_eq!(resource_of("ecr", "GetAuthorizationToken", b"{}", "us-east-1", "111122223333").as_deref(), Some("*"));
-        assert_eq!(resource_of("ecr", "DescribeRepositories", b"{}", "us-east-1", "111122223333"), None);
-        assert_eq!(resource_of("rds", "CreateDBInstance", b"", "us-east-1", "111122223333"), None);
+    fn every_resource_a_request_names_must_be_allowed() {
+        let caller = role(&[TENANT_REPOSITORIES]);
+        let inside = "arn:aws:ecr:us-east-1:111122223333:repository/acme-tenants/web".to_string();
+        let outside = "arn:aws:ecr:us-east-1:111122223333:repository/other/web".to_string();
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside.clone()])).is_ok());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside, outside])).is_err());
+    }
+
+    #[test]
+    fn an_unresolved_request_is_decided_on_its_action() {
+        let caller = role(&[TENANT_REPOSITORIES]);
+        let unresolved = Resources::Unresolved("no repository named".to_string());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &unresolved).is_ok());
+        assert!(decide_resources(&caller, "ecr:DeleteRepository", &unresolved).is_err());
+    }
+
+    #[test]
+    fn an_action_on_no_resource_type_needs_a_grant_on_every_resource() {
+        let caller = role(&[TENANT_REPOSITORIES, r#"{"Statement":[{"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"}]}"#]);
+        let everywhere = Resources::Named(vec!["*".to_string()]);
+        assert!(decide_resources(&caller, "ecr:GetAuthorizationToken", &everywhere).is_ok());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &everywhere).is_err());
     }
 
     #[test]

@@ -38,9 +38,34 @@ done
 for manifest in rbac-snapshot-controller setup-snapshot-controller; do
   kubectl apply -f "$SNAPSHOTTER/deploy/kubernetes/snapshot-controller/$manifest.yaml" >>"$LOG"
 done
+# The chart's own images come from ECR Public, which throttles the shared addresses of
+# GitHub's runners (TOOMANYREQUESTS on its manifests, run 49964977139). The same releases are
+# published on registry.k8s.io, which does not: the driver under the digest ECR Public serves,
+# the sidecars as the upstream builds of the versions chart 2.70.0 runs (ECR Public's
+# -eksbuild.1 tags rebuild them). Each is pinned by the digest of its index, resolved on
+# 2026-12-17, loaded into the nodes, and named in the chart's values, one
+# "<values key>=<image>@<digest>" per line.
+EBS_CSI_IMAGES="image=registry.k8s.io/provider-aws/aws-ebs-csi-driver:v1.70.0@sha256:fb946821ebe26fdcd7fb9a6adc4e38b2c636957c42bdd2cb06723e77f834fce9
+sidecars.attacher.image=registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559
+sidecars.nodeDriverRegistrar.image=registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5
+sidecars.provisioner.image=registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829
+sidecars.resizer.image=registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc
+sidecars.snapshotter.image=registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1@sha256:b534b99edb61a5f95e297da8e2a133d36e27ad098e2f643393986e86f093d425
+sidecars.livenessProbe.image=registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f"
+[[ $EBS_CSI_IMAGES == *"/aws-ebs-csi-driver:v1.${EBS_CSI_CHART_VERSION#2.}@"* ]] ||
+  fail "EBS_CSI_IMAGES does not name the driver release of the chart $EBS_CSI_CHART_VERSION"
+EBS_CSI_IMAGE_VALUES=()
+for entry in $EBS_CSI_IMAGES; do
+  key=${entry%%=*}
+  pin=${entry#*=}
+  image=${pin%@*}
+  preload_image "$image" "$pin"
+  EBS_CSI_IMAGE_VALUES+=(--set "$key.repository=${image%:*}" --set "$key.tag=${image##*:}")
+done
+say "the EBS CSI driver images are loaded into the nodes"
 helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
   --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
-  --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
+  "${EBS_CSI_IMAGE_VALUES[@]}" --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
   --set-json 'node.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}' \
   --set-string "controller.serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$CSI_ROLE" \
   --wait --timeout 6m >>"$LOG" 2>&1 || {
@@ -48,6 +73,7 @@ helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI
   kubectl -n kube-system get pods -o wide
   kubectl -n kube-system describe pods -l app.kubernetes.io/name=aws-ebs-csi-driver | tail -n 60
   kubectl -n kube-system logs -l app.kubernetes.io/name=aws-ebs-csi-driver -c ebs-plugin --tail 40 || true
+  kubectl -n kube-system get events --sort-by=.lastTimestamp | tail -n 30
   fail "the EBS CSI driver did not become ready"
 }
 say "the EBS CSI driver chart $EBS_CSI_CHART_VERSION runs"

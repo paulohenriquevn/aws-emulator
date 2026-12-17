@@ -477,6 +477,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             requested_subnets
         };
 
+        // fork: ElastiCache creates AWSServiceRoleForElastiCache on the account's first use
+        // (see [`crate::state::ensure_elasticache_service_linked_role`]), decided for THIS
+        // caller before this store is locked and before anything is written.
+        crate::state::ensure_elasticache_service_linked_role(&*self.engine, ctx)
+            .map_err(CreateServerlessCacheError::access_denied)?;
         let now = ::std::time::SystemTime::now();
         // `KmsKeyId` is the "ARN of the customer managed key for encrypting the
         // data at rest", which the cache reports for the rest of its life, so the
