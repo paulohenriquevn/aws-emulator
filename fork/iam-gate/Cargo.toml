@@ -1,6 +1,6 @@
 [package]
 name = "aws-emulator-fork-iam-gate"
-description = "Applies the caller's IAM identity-based policies to every service the fork mounts, on the resource where it knows it and on the action otherwise."
+description = "Applies the caller's IAM identity-based policies to every service the fork mounts, on the resources a request names where the Service Authorization Reference and the request let it name them, and on the action otherwise."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ http = { workspace = true }
 serde_json = { workspace = true }
 service-common = { path = "../../services/common" }
 service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
+# The KMS store resolves the key a KMS request names by alias to the key ARN IAM decides on.
+service-com-amazonaws-kms-trentservice = { workspace = true }
 service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }
 smithy-server-runtime = { workspace = true }
 tracing = { workspace = true }
