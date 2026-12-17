@@ -270,24 +270,26 @@ async fn an_update_changes_no_other_roles_trust_policy() {
     }
 }
 
-/// RULE: a name the ACCOUNT does not hold and no service keeps provisioned "referenced a
-/// resource entity that does not exist" — the modelled `NoSuchEntityException` (HTTP 404)
-/// — and the call persists nothing.
+/// RULE: a name the account holds no role under "referenced a resource entity that does
+/// not exist" (the modelled `NoSuchEntityException`, HTTP 404), and the call persists
+/// nothing. A name AWS publishes for a service-linked role nobody created is such a name:
+/// the role exists only once it was created.
 #[tokio::test]
 async fn updating_a_role_the_account_does_not_hold_is_not_found() {
     let router = router();
     create_role(&router, "HeldRole", "/").await;
 
-    // Rows: a plain absent name, names one character either side of a held one, and the
-    // whole admitted alphabet. A role name AWS PUBLISHES for a service's own
-    // service-linked role is NOT among them: that name resolves to the role the service
-    // keeps provisioned, which `updating_a_service_linked_roles_trust_policy_is_refused`
-    // asserts is refused as unmodifiable rather than reported absent.
+    // Rows: a plain absent name, names one character either side of a held one, the
+    // whole admitted alphabet, and two names AWS publishes for a service's own
+    // service-linked role that nothing created (source:
+    // `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`).
     let absent = [
         "absent",
         "HeldRol",
         "HeldRoles",
         "role_with+every=allowed.char@-",
+        "AWSServiceRoleForBackup",
+        "AWSServiceRoleForECS",
     ];
     for role_name in absent {
         let (status, body) = update(&router, role_name, DOCUMENTS[0].1).await;
@@ -304,8 +306,8 @@ async fn updating_a_role_the_account_does_not_hold_is_not_found() {
         // The refused update minted nothing: the name still resolves to no role of the
         // account's.
         let (get_status, got) = call(&router, "GetRole", &[("RoleName", role_name)]).await;
-        assert!(
-            get_status == 404 || element(&got, "Path").starts_with("/aws-service-role/"),
+        assert_eq!(
+            get_status, 404,
             "case {role_name:?}: a refused update must persist no role, got {get_status}: {got}"
         );
     }
@@ -372,22 +374,24 @@ async fn a_trust_policy_that_is_not_a_json_policy_is_refused() {
 /// service that depends on the service-linked role can modify or delete the role on
 /// your behalf" — so a caller's update of such a role's trust policy is refused with
 /// the modelled `UnmodifiableEntityException` (HTTP 400) and the role keeps the trust
-/// policy the service's own role carries. The protection is about the ROLE, so it holds
-/// both for one this account created through `CreateServiceLinkedRole` and for one a
-/// service keeps provisioned under its published name, which `GetRole` reports without
-/// the account creating anything.
+/// policy the service's own role carries. It holds for every role created through
+/// `CreateServiceLinkedRole`, whether the create named it with a derived name or with
+/// the name AWS publishes for the service.
 #[tokio::test]
 async fn updating_a_service_linked_roles_trust_policy_is_refused() {
     let router = router();
 
-    // Rows spanning the service the role is linked to, and HOW the role came to be: the
-    // first three are created by this account, the last two are names AWS publishes that
-    // nothing here created (source: `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`, the
-    // catalog `tests/all/service_provisioned_roles.rs` pins).
+    // Rows spanning the service the role is linked to, and the name the create gives it:
+    // the last two principals are ones AWS publishes a role name for (source:
+    // `state::PUBLISHED_SERVICE_LINKED_ROLE_NAMES`, the catalog
+    // `tests/all/service_linked_role_existence.rs` pins), so their roles are created under
+    // that published name.
     let principals = [
         "lambda.amazonaws.com",
         "elasticbeanstalk.amazonaws.com",
         "autoscaling.amazonaws.com",
+        "backup.amazonaws.com",
+        "ecs.amazonaws.com",
     ];
     let mut roles: Vec<String> = Vec::new();
     for principal in principals {
@@ -403,8 +407,6 @@ async fn updating_a_service_linked_roles_trust_policy_is_refused() {
         );
         roles.push(element(&created, "RoleName"));
     }
-    roles.push("AWSServiceRoleForBackup".to_string());
-    roles.push("AWSServiceRoleForECS".to_string());
 
     for role_name in roles {
         let held = reported_trust_policy(&router, &role_name).await;

@@ -422,6 +422,31 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             ));
         }
 
+        // fork: "When you create a managed node group in the AWS Management Console, the AWS
+        // CLI, or the AWS API, Amazon EKS creates the service-linked role for you"
+        // ("Using roles for Amazon EKS node groups", Amazon EKS User Guide),
+        // AWSServiceRoleForAmazonEKSNodegroup, linked to eks-nodegroup.amazonaws.com, and "you
+        // must configure permissions to allow an IAM entity ... to create ... a
+        // service-linked role" (same page). So the account's first node group brings the role
+        // in, decided for THIS caller as `iam:CreateServiceLinkedRole` with
+        // `iam:AWSServiceName` = eks-nodegroup.amazonaws.com, with this store not held and
+        // before the node group or any of its instances is created, so a refusal leaves
+        // nothing behind. The refusal is the modelled `AccessDeniedException` (403) naming
+        // the action and the role ARN, as the pass-role refusal above is answered.
+        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+            &*self.engine,
+            Some(ctx),
+            state::NODEGROUP_SERVICE_LINKED_ROLE_PRINCIPAL,
+            state::NODEGROUP_SERVICE_LINKED_ROLE_NAME,
+            None,
+        )
+        .map_err(|denied| -> CreateNodegroupError {
+            CreateNodegroupErrorModeled::AccessDeniedException(AccessDeniedException {
+                message: Some(denied.message),
+            })
+            .into()
+        })?;
+
         // fork: the client the node group's instances are launched through, built before the
         // store's guard is taken (`crate::state::nodegroup_instances`).
         let launcher = state::nodegroup_instances::node_launcher(ctx, &region);

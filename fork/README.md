@@ -8,7 +8,7 @@ account. Everything the fork adds lives in this directory, plus a few patches in
 
 | Path | What |
 |---|---|
-| `services.txt` | The 28 AWS service crates the router mounts. The upstream router builds every service and needs about 100 GB of build output; ours builds only these. |
+| `services.txt` | The 29 AWS service crates the router mounts. The upstream router builds every service and needs about 100 GB of build output; ours builds only these. |
 | `render_router.py` | Generates `router/` from `services.txt`. `--check` fails when the generated files are stale. |
 | `router/` | The slim router crate. Its binary is `aws-emulator-fork`. |
 | `console/` | The read-only web console the binary serves at `/_console/`: a React app in `console/web` and the crate that embeds its build. |
@@ -210,6 +210,10 @@ Every few seconds it reconciles each Region:
 | A cluster is `CREATING` | Creates a network interface in the cluster's first subnet (`Amazon EKS <cluster>`), and a kind control plane on the VPC's Docker network that signs with the cluster's CA, issues service account tokens as its OIDC issuer and answers at the interface's address on port 6443. Registers the service account key set and the endpoint, which turns the cluster `ACTIVE`. |
 | A node group instance is `running` | Runs a kind node container at the instance's private address, named after its private DNS name, and joins it with the instance's providerID, the node group's labels and taints, and the `eks.amazonaws.com/nodegroup` label. |
 | An instance is gone | Deletes its Node and its container. |
+| An EBS volume is attached to an instance | Backs the volume with a loop device and puts a device file for it in the node's container, under the name `AttachVolume` gave. A detach removes both and keeps the data. |
+| An EBS volume is deleted | Deletes its data. |
+| A snapshot of an EBS volume is created | Copies the volume's data to `<state-dir>/snapshots/<region>/<snapshot-id>.img`. A volume created from the snapshot starts with that copy. |
+| A snapshot is deleted | Deletes its copy. Volumes created from it keep their data. |
 | The cluster is gone | Deletes the kind cluster and the network interface. |
 
 The VPC's Docker network has the VPC's CIDR and hands out container addresses only from the
@@ -228,9 +232,11 @@ namespaces of its scope. The principal that created the cluster has the cluster-
 `CreateCluster` gives it.
 
 A token is accepted only when its request goes to the emulator: the host of
-`AWS_ENDPOINT_URL`, or a name in `--sts-aliases` (on the emulator's own host, clients reach it
-at `localhost`, and S3 Control needs that name). Whatever the name, the provisioner sends the
-request to `AWS_ENDPOINT_URL` with that name as its `Host`, which the signature covers.
+`AWS_ENDPOINT_URL`, `aws.emulator.internal` on its port (the name pods reach the emulator by,
+so a token `aws eks get-token` makes in a pod), or a name in `--sts-aliases` (on the
+emulator's own host, clients reach it at `localhost`, and S3 Control needs that name).
+Whatever the name, the provisioner sends the request to `AWS_ENDPOINT_URL` with that name as
+its `Host`, which the signature covers.
 
 Before it registers a cluster, and again every minute while the cluster runs, the provisioner
 installs what Amazon EKS runs on its control plane, so a chart written for Amazon EKS needs no
@@ -239,7 +245,16 @@ change here:
 | Add-on | What a pod gets |
 |---|---|
 | `amazon-eks-pod-identity-webhook` v0.6.19, pinned by digest, in `kube-system` on the control-plane node | IRSA, as on Amazon EKS: a pod whose service account carries `eks.amazonaws.com/role-arn` gets `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, a projected token for the audience `sts.amazonaws.com`, `AWS_REGION`, `AWS_DEFAULT_REGION` and `AWS_STS_REGIONAL_ENDPOINTS=regional`. |
-| The MutatingWebhookConfiguration `aws-emulator-endpoint`, served by the provisioner at `/mutate/{region}/{cluster}` | Every container and init container gets `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` (the provisioner's own `AWS_ENDPOINT_URL`), `AWS_CA_BUNDLE` and `SSL_CERT_FILE` (the public roots plus the emulator's CA), and `NODE_EXTRA_CA_CERTS` (the emulator's CA), from a ConfigMap mounted read-only at `/etc/aws-emulator`. |
+| The MutatingWebhookConfiguration `aws-emulator-endpoint`, served by the provisioner at `/mutate/{region}/{cluster}` | The pod reaches the emulator by name: its `/etc/hosts` maps `aws.emulator.internal` and `000000000000.aws.emulator.internal` to the address of the provisioner's own `AWS_ENDPOINT_URL` (`hostAliases`, added to the pod's own). Every container and init container gets `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` (`https://aws.emulator.internal:<port>`), `AWS_ENDPOINT_URL_S3` (that address, see below), `AWS_CA_BUNDLE` and `SSL_CERT_FILE` (the public roots plus the emulator's CA), and `NODE_EXTRA_CA_CERTS` (the emulator's CA), from a ConfigMap mounted read-only at `/etc/aws-emulator`. |
+
+Pods use a name rather than the address because an SDK prefixes the endpoint's host with the
+account id for some services: a Go SDK v2 `cloudfrontkeyvaluestore` client dials
+`000000000000.<host>`, which has no meaning for an address. The emulator's certificate names
+both forms. S3 is the exception: an SDK addresses a bucket as a label of a named endpoint
+(`<bucket>.aws.emulator.internal`), which no `/etc/hosts` entry covers for every bucket, and
+by path on an address, so S3 keeps the address. A name the pod already maps in its own
+`hostAliases` keeps the pod's address. A `hostNetwork` pod reads the node's `/etc/hosts`,
+which `hostAliases` do not reach, so it gets the address for every service.
 
 The pod identity webhook runs on the control-plane node, where Amazon EKS runs it, so it serves
 pods created before any node has joined, and the cluster turns `ACTIVE` only once it is
@@ -293,19 +308,39 @@ Pods reach the emulator at `AWS_ENDPOINT_URL` through their node and the VPC's g
 must be an address the VPC networks route to (on the staging host, `172.29.0.1`, with the
 firewall admitting `10.0.0.0/8`).
 
+A volume's data is a sparse file, `<state-dir>/volumes/<region>/<volume-id>.img`: it takes the
+volume's size only as the volume fills. Loop devices belong to the host's kernel, so each pass
+reads them from the host and releases every one that backs a file of this provisioner and that
+no running node needs. This takes `losetup` and root. The EBS CSI driver needs two settings on
+these clusters: a node affinity that keeps its node plugin off the control-plane node, which is
+no EC2 instance, and `node.metadataSources=kubernetes`, because a pod reaches no instance
+metadata.
+
+A snapshot differs from one on AWS in two ways. It holds the volume as the provisioner's next
+pass finds it, not as it was when `CreateSnapshot` answered, and the emulator reports it
+`completed` whether or not the copy is done: a script that changes the data afterwards waits
+for the snapshot's file first. And the mounted file system is frozen while it is copied
+(`fsfreeze`, for at most 120 seconds), so its writers wait and the copy is cleaner than the
+crash-consistent snapshot EBS takes. A volume with no file system mounted is copied as it is.
+
 `fork/eks-provisioner/e2e.sh <emulator> <provisioner>` creates a cluster and a node group with
 the AWS CLI, waits for them to turn `ACTIVE`, lists the instances as Ready nodes with a
 kubeconfig from `aws eks update-kubeconfig`, runs `aws sts get-caller-identity` in a pod whose
 service account names an IRSA role and that sets no AWS variable, copies an image into the
 emulator's ECR with crane and runs it in a pod with no `imagePullSecret`, checks a role with no access
-entry is refused, and deletes everything. A provisioner tears down only the kind clusters it
+entry is refused, mounts a volume through the EBS CSI driver, restores it from a
+`VolumeSnapshot` and checks that no loop device is left behind, and deletes everything. A provisioner tears down only the kind clusters it
 keeps a state directory for, so the script runs beside another emulator and provisioner on the
 same host with `E2E_PORT` and `E2E_WEBHOOK_PORT` set to free ports.
 
 Limits:
 
-- Kubernetes 1.31 to 1.35, the versions kind v0.31.0 has node images for. A cluster of
-  another version stays `CREATING` and the provisioner logs the versions it supports.
+- Kubernetes 1.31 to 1.37. The provisioner is built with kind v0.33.0 and runs its node images
+  for 1.34 to 1.37; 1.33 runs the image kind v0.32.0 published and 1.31 and 1.32 those of kind
+  v0.31.0, since kind v0.33.0 publishes none older. `e2e.sh` runs 1.37. A cluster of another
+  version stays `CREATING` and the provisioner logs the versions it supports.
+- `UpdateClusterVersion` does not rebuild the kind cluster: the Kubernetes that runs stays the
+  version the cluster was created with.
 - A cluster name must be a valid kind cluster name: lowercase letters, digits, `-` and `.`.
 - Nodes join with a kubeadm bootstrap token, not as the node role's access entry, and the
   control plane is a Node of the cluster too, tainted `NoSchedule`.
@@ -318,6 +353,11 @@ Limits:
 - Pods take addresses from `100.64.0.0/16`, not from the VPC: kind's CNI is not the Amazon
   VPC CNI. A pod's traffic leaves its node from the instance's address.
 - Clusters are created one after another; each takes about a minute.
+- `ModifyVolume` does not grow an attached volume's device.
+- A snapshot of an instance's root volume and a copy made by `CopySnapshot` have no data, and a
+  volume created from one is not attached: the provisioner logs the snapshot it lacks.
+- The provisioner deletes the data of a volume the emulator no longer lists, so volumes do not
+  outlive an emulator that restarts without its state.
 
 ## IAM on every service
 
@@ -330,14 +370,28 @@ name, with `monitoring` read as `cloudwatch`, and S3 operations mapped to the ac
 is a 403 in the service's protocol: `UnauthorizedOperation` for EC2, `AccessDeniedException` for
 the JSON protocols and `AccessDenied` for the others.
 
-The decision is simulated at the action level, because the router does not know which resource a
-request addresses or what its condition keys would hold. An `Allow` counts for every action it
-names, whatever its `Resource` and `Condition`. A `Deny` counts only on `"Resource": "*"` without
-a condition. A role missing an action is refused, and a role whose grant is scoped by ARN or tag
-(as the AWS Load Balancer Controller's policy is) is not refused by mistake. A scoped `Deny` is
-not applied at all.
+For ECR, S3, KMS, EKS, RDS, ElastiCache, CloudWatch Logs and EC2 the gate names the resources a
+call addresses. The resource types of each action and their ARN formats come from the Service
+Authorization Reference JSON (`servicereference.us-east-1.amazonaws.com`), pinned in
+`iam-gate/service-reference/` with the date it was read; `refresh.py` there rebuilds it. The
+placeholders of each format are filled from the request: the members of a JSON or query body,
+the labels of an EKS path, the bucket and key of an S3 request (path or virtual host), the
+credential's Region and the caller's account. A KMS key named by an alias is decided on the key's
+ARN. An action that names no resource type is decided against `*`. Every resource the request
+names must then be allowed: a statement counts only where its `Resource` or `NotResource` covers
+the ARN, as on AWS, so a role allowed `s3:GetObject` on `acme-*/*` is refused `other-b/key`.
+Condition keys are not known: an `Allow` counts whatever its `Condition` says, and a `Deny` with a
+`Condition` is not applied.
 
-Not asked about: the account's own credential (the emulator's administrator), an unsigned
+Where the gate cannot name every resource of the action (a resource type it has not mapped, such
+as an EKS node group, whose ARN carries an id no request holds, or most of EC2's `RunInstances`),
+the call is decided at the action level, and the gate logs why at debug level. Then an `Allow`
+counts for every action it names, whatever its `Resource` and `Condition`, and a `Deny` counts only
+on `"Resource": "*"` without a condition. Services outside the list above are decided at the
+action level too.
+
+Not asked about: the account's own credential (the emulator's administrator, which stands for the
+account's root credentials and, like them, is not restricted by IAM policies), an unsigned
 request, a call one emulated service makes into another, a principal holding an AWS managed
 policy the emulator does not carry, and IAM, STS, Secrets Manager and ACM, which authorize their
 own calls. `fork/kubernetes/run.sh` turns the gate on and gives each role the policy its
@@ -348,7 +402,26 @@ controller documents.
 With `EMULATOR_RDS_BACKEND=docker`, `CreateDBInstance` for engine `postgres` starts a
 `postgres:<major version>` container (`EngineVersion=16.6` runs `postgres:16`; no version runs
 `postgres:17`) with the master user, its password (the request's, or the one RDS generated for
-the managed secret) and `DBName`. `EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
+the managed secret) and `DBName`. As on RDS, the master user is no superuser: it is
+`NOSUPERUSER CREATEDB CREATEROLE`, a member of `rds_superuser` (which holds `rds_password`,
+`rds_replication`, `pg_monitor` and `pg_signal_backend`), and owns its first database, so a
+statement only a superuser may run, such as `ALTER ROLE ... NOSUPERUSER`, fails as it does on
+RDS. The cluster's superuser is `rdsadmin`, with no password: the emulator reaches it through the
+container's local socket only.
+
+Extensions follow RDS as well. Only the extensions RDS supports for the major version are
+available (the list is pinned from the RDS for PostgreSQL Release Notes, with its date, in
+`postgres_extensions/supported.txt` of the RDS crate), so `file_fdw` is not, and
+`pg_stat_statements` is preloaded as in RDS's default parameter group. A member of
+`rds_superuser` creates any of them, including those PostgreSQL leaves to a superuser such as
+`pg_stat_statements`; another role creates only the trusted ones. `rds.allowed_extensions`, read
+from the instance's DB parameter group at start and written to the server on every change applied
+immediately, limits the extensions every role may create, with RDS's error. The supported
+extensions the `postgres` image does not ship, such as `vector` and `postgis`, are not available.
+Two traces of the mechanism stay visible where RDS shows none: the `trusted` column of
+`pg_available_extension_versions` reads true for the extensions only `rds_superuser` may create,
+and every database holds a schema `rdsadmin` with an event trigger's functions.
+`EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
 repository, for a mirror. The emulator needs `docker` on its `PATH` and access to the Docker
 daemon. `fork/acceptance/run.sh` turns the backend on.
 
@@ -423,6 +496,7 @@ upstream ships the fix.
 | Service | Gap | Upstream |
 |---|---|---|
 | EC2 | Tags on network ACLs | aws/aws-emulator#76 |
+| EC2 | `CreateVolume` restores a completed snapshot, with its size, encryption state and KMS key (`src/ops/create_volume.rs`). The volume's data is not copied | not reported yet |
 | EC2 | Revoking an all-protocols rule that names a port range | aws/aws-emulator#46 |
 | EC2 | `DescribeTags` is implemented over the resources `CreateTags` tags (`src/ops/describe_tags.rs`, `src/state/tag_descriptions.rs`) | not reported yet |
 | ACM | One DNS validation CNAME for a wildcard and its apex | aws/aws-emulator#536 |
@@ -430,6 +504,9 @@ upstream ships the fix.
 | TLS | The certificate covers `000000000000.localhost`, the host S3 Control dials | aws/aws-emulator#56 |
 | STS | A presigned `GetCallerIdentity`, an EKS token's request, is valid for 15 minutes from `X-Amz-Date` whatever its `X-Amz-Expires`, as STS accepts it (`vendor/server/src/request_authentication.rs`) | not reported yet |
 | RDS (and core listeners) | An instance created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves it, so `Endpoint.Port` matches it | aws/aws-emulator#537 |
+| Core server | A request signed with SigV4A (`AWS4-ECDSA-P256-SHA256`) is verified against the public key of its credential, and its access key is the caller's (`vendor/server/src/request_authentication_sigv4a.rs`, `extract_akid` in `vendor/server/src/lib.rs`) | not reported yet |
+| Core router | A service's buffered answer reaches the connection without being copied (`buffered_bytes` in `vendor/smithy-server-runtime/src/multi_service_router.rs`), so a large body does not hold a runtime thread | not reported yet |
+| ECR | A layer push or pull does not stall the connections served by the same runtime (`off_the_runtime` in `src/service.rs`) | not reported yet |
 | Core router | `MultiServiceRouter` runs an installed `RequestAuthorizer` after request authentication (`vendor/smithy-server-runtime/src/multi_service_router.rs`), which `iam-gate/` installs | not reported yet |
 | ElastiCache | `DeleteReplicationGroup` is implemented | aws/aws-emulator#355 |
 | STS | `AssumeRoleWithWebIdentity` verifies tokens against a service account key set registered for an EKS cluster's issuer | not reported yet |
@@ -437,6 +514,7 @@ upstream ships the fix.
 | ElastiCache | `EMULATOR_ELASTICACHE_BACKEND=docker` serves a Valkey or Redis OSS group or cluster from a real server in a container (`src/state/redis_container.rs`) | not reported yet |
 | Elastic Load Balancing v2 | A `forward` to an `instance` or `ip` target group passes the request on to the target over HTTP/1.1 (`src/service/target_proxy.rs`) instead of answering 502 | not reported yet |
 | Elastic Load Balancing v2 | An `HTTPS` target group is reached over TLS without validating the target's certificate, and a forwarded request answers 502 when no inbound rule of the target's security groups admits the load balancer on the traffic port (`src/service/target_proxy.rs`, `traffic_admitted` in `src/state/health_check_firewall.rs`) | not reported yet |
+| Elastic Load Balancing v2 | A request that asks to upgrade its connection, as a WebSocket client does, is passed on to the target asking for it, and after the target's `101` the client's connection is joined to the target's (`src/service/target_proxy.rs`, `vendor/server/src/protocol_switch.rs`) instead of reaching the target without its `Connection` header | not reported yet |
 | RDS | `EMULATOR_RDS_BACKEND=docker` serves a PostgreSQL DB instance with a real PostgreSQL server in a container (`src/state/data_plane/postgres_container.rs`) | not reported yet |
 | Elastic Load Balancing v2 | `EMULATOR_ELB_LISTENER_SOCKETS=off` makes an Application Load Balancer publish an `elb.amazonaws.com` name instead of a socket's `host:port` | not reported yet |
 | Elastic Load Balancing v2 | An unsigned form `POST /` on the emulator's endpoint (STS `AssumeRoleWithWebIdentity`) is not claimed as load balancer traffic, so it no longer answers `500 AmbiguousService` beside an ALB with a rule for `/` | not reported yet |

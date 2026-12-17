@@ -420,6 +420,142 @@ async fn the_endpoint_is_a_real_postgres_server_of_the_requested_major_version()
     );
 }
 
+/// The master user of an RDS for PostgreSQL instance is no superuser: it is a member of
+/// `rds_superuser` with `CREATEROLE` and `CREATEDB` ("Understanding the rds_superuser
+/// role", Amazon RDS User Guide). So it creates roles and databases, and a statement only a
+/// superuser may run, such as one that writes the `SUPERUSER` attribute, fails as on RDS.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn the_master_user_is_a_member_of_rds_superuser_and_no_superuser() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-master-role", "16").await;
+
+    let mut session = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    let superuser = query(&mut session, "SELECT rolsuper::text FROM pg_roles WHERE rolname = current_user").await;
+    let rds_superuser =
+        query(&mut session, "SELECT pg_has_role(current_user, 'rds_superuser', 'MEMBER')::text").await;
+    let create_role = query(&mut session, "CREATE ROLE tenant_owner LOGIN").await;
+    let create_database = query(&mut session, "CREATE DATABASE tenant_data").await;
+    let alter_superuser = query(&mut session, &format!("ALTER ROLE {MASTER_USER} NOSUPERUSER")).await;
+
+    assert_eq!(superuser.expect("pg_roles answers"), vec!["false".to_string()]);
+    assert_eq!(rds_superuser.expect("pg_has_role answers"), vec!["true".to_string()]);
+    assert!(create_role.is_ok(), "the master user creates roles: {create_role:?}");
+    assert!(create_database.is_ok(), "the master user creates databases: {create_database:?}");
+    let refused = alter_superuser.expect_err("ALTER ROLE ... NOSUPERUSER needs a superuser");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+}
+
+/// On RDS the master user, as a member of `rds_superuser`, creates every extension RDS
+/// supports for the instance's version, including the ones PostgreSQL leaves to a superuser
+/// such as `pg_stat_statements` ("Using PostgreSQL extensions with Amazon RDS for
+/// PostgreSQL", Amazon RDS User Guide). An extension RDS does not support for the version is
+/// not available at all ("Extensions supported for RDS for PostgreSQL 16", Amazon RDS for
+/// PostgreSQL Release Notes), even though the PostgreSQL image ships it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn the_master_user_creates_the_extensions_rds_supports_for_the_version() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-extensions", "16").await;
+
+    let mut session = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    let statements = query(&mut session, "CREATE EXTENSION pg_stat_statements").await;
+    let collected = query(&mut session, "SELECT count(*) >= 0 FROM pg_stat_statements").await;
+    let foreign_data = query(&mut session, "CREATE EXTENSION postgres_fdw").await;
+    let owner = query(
+        &mut session,
+        "SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname = 'pg_stat_statements'",
+    )
+    .await;
+    let offered = query(&mut session, "SELECT count(*) FROM pg_available_extensions WHERE name = 'file_fdw'").await;
+    let unsupported = query(&mut session, "CREATE EXTENSION file_fdw").await;
+
+    assert!(statements.is_ok(), "the master user creates pg_stat_statements: {statements:?}");
+    assert_eq!(collected.expect("pg_stat_statements is preloaded, as on RDS"), vec!["t".to_string()]);
+    assert!(foreign_data.is_ok(), "the master user creates postgres_fdw: {foreign_data:?}");
+    assert_eq!(owner.expect("pg_extension answers"), vec![MASTER_USER.to_string()]);
+    assert_eq!(offered.expect("pg_available_extensions answers"), vec!["0".to_string()]);
+    let refused = unsupported.expect_err("RDS does not offer file_fdw");
+    assert_ne!(refused.code, "42501", "file_fdw is unavailable, not forbidden: {refused:?}");
+    assert!(refused.message.contains("file_fdw"), "got {refused:?}");
+}
+
+/// A role outside `rds_superuser` creates the trusted extensions on a database it may create
+/// in, as on PostgreSQL 13 and later, and still cannot create one PostgreSQL leaves to a
+/// superuser.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn a_role_outside_rds_superuser_creates_only_trusted_extensions() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-trusted-extensions", "16").await;
+    let mut master = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    query(&mut master, "CREATE ROLE reporter LOGIN PASSWORD 'reporter-Secret-42'").await.expect("a role is created");
+    query(&mut master, &format!("GRANT CREATE ON DATABASE {DATABASE} TO reporter")).await.expect("CREATE is granted");
+
+    let mut session = login(port, true, "reporter", "reporter-Secret-42").await.expect("the role logs in over TLS");
+    let trusted = query(&mut session, "CREATE EXTENSION pg_trgm").await;
+    let superuser_only = query(&mut session, "CREATE EXTENSION pg_stat_statements").await;
+
+    assert!(trusted.is_ok(), "a trusted extension is created: {trusted:?}");
+    let refused = superuser_only.expect_err("pg_stat_statements needs rds_superuser");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+}
+
+/// `rds.allowed_extensions` names the only extensions an instance installs, for every role,
+/// the master user included; it is dynamic, so a change applied immediately holds for the
+/// next `CREATE EXTENSION` ("Restricting installation of PostgreSQL extensions", Amazon RDS
+/// User Guide).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn rds_allowed_extensions_limits_what_the_master_user_creates() {
+    let _serial = container_backend();
+    let router = emulator();
+    let group = "pg16-allowed-extensions";
+    let (status, body) = call(
+        &router,
+        "CreateDBParameterGroup",
+        &[
+            ("DBParameterGroupName", group),
+            ("DBParameterGroupFamily", "postgres16"),
+            ("Description", "allowed extensions"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200, "CreateDBParameterGroup: {body}");
+    let allow = |value: &'static str| {
+        [
+            ("DBParameterGroupName", group),
+            ("Parameters.Parameter.1.ParameterName", "rds.allowed_extensions"),
+            ("Parameters.Parameter.1.ParameterValue", value),
+            ("Parameters.Parameter.1.ApplyMethod", "immediate"),
+        ]
+    };
+    let (status, body) = call(&router, "ModifyDBParameterGroup", &allow("pgcrypto")).await;
+    assert_eq!(status, 200, "ModifyDBParameterGroup: {body}");
+    let (port, _) =
+        available_instance_with(&router, "pg-allowed-extensions", "16", &[("DBParameterGroupName", group)]).await;
+
+    let mut session = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    let listed = query(&mut session, "CREATE EXTENSION pgcrypto").await;
+    let unlisted = query(&mut session, "CREATE EXTENSION pg_trgm").await;
+    let (status, body) = call(&router, "ModifyDBParameterGroup", &allow("*")).await;
+    assert_eq!(status, 200, "ModifyDBParameterGroup: {body}");
+    let after_change = query(&mut session, "CREATE EXTENSION pg_trgm").await;
+
+    assert!(listed.is_ok(), "a listed extension is created: {listed:?}");
+    let refused = unlisted.expect_err("pg_trgm is not in rds.allowed_extensions");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+    assert_eq!(refused.message, "permission denied to create extension \"pg_trgm\"");
+    assert!(after_change.is_ok(), "'*' allows every supported extension again: {after_change:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker; run with --ignored"]
 #[allow(clippy::await_holding_lock)]
@@ -614,6 +750,8 @@ async fn a_dropped_container_leaves_a_newer_one_of_its_name_running() {
         master_username: MASTER_USER.to_string(),
         master_password: MASTER_PASSWORD.to_string(),
         database: None,
+        major_version: "16".to_string(),
+        allowed_extensions: postgres_container::EVERY_EXTENSION.to_string(),
     };
     let older = PostgresContainer::start(spec.clone());
     older.ready().await.expect("the older container is ready");
@@ -625,5 +763,34 @@ async fn a_dropped_container_leaves_a_newer_one_of_its_name_running() {
 
     assert!(container_exists(&spec.name), "dropping the older container removed the newer {}", spec.name);
     TcpStream::connect(address).await.expect("the newer container still accepts connections");
+    drop(newer);
+}
+
+/// A container started right after one of the same name was dropped starts: the name is
+/// waited for while the dropped one is still being removed, instead of `docker run`
+/// failing because the name is taken.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn a_container_started_while_one_of_its_name_is_removed_starts() {
+    use postgres_container::{ContainerSpec, PostgresContainer};
+    let _serial = container_backend();
+    let spec = ContainerSpec {
+        name: postgres_container::container_name("db-reused-name"),
+        image: postgres_container::image_for(postgres_container::DEFAULT_IMAGE_REPOSITORY, Some("16")),
+        master_username: MASTER_USER.to_string(),
+        master_password: MASTER_PASSWORD.to_string(),
+        database: None,
+        major_version: "16".to_string(),
+        allowed_extensions: postgres_container::EVERY_EXTENSION.to_string(),
+    };
+    let older = PostgresContainer::start(spec.clone());
+    older.ready().await.expect("the older container is ready");
+
+    drop(older);
+    let newer = PostgresContainer::start(spec.clone());
+    let started = newer.ready().await;
+
+    assert!(started.is_ok(), "the newer container must start: {started:?}");
     drop(newer);
 }

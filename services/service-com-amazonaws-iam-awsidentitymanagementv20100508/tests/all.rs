@@ -331,14 +331,14 @@ mod server_certificates;
 mod service_last_accessed_details;
 #[path = "all/service_linked_role_deletion.rs"]
 mod service_linked_role_deletion;
+#[path = "all/service_linked_role_existence.rs"]
+mod service_linked_role_existence;
 #[path = "all/service_linked_role_published_names.rs"]
 mod service_linked_role_published_names;
 #[path = "all/service_linked_role_removal.rs"]
 mod service_linked_role_removal;
 #[path = "all/service_linked_roles.rs"]
 mod service_linked_roles;
-#[path = "all/service_provisioned_roles.rs"]
-mod service_provisioned_roles;
 #[path = "all/service_specific_credential_deletion.rs"]
 mod service_specific_credential_deletion;
 #[path = "all/service_specific_credential_reset.rs"]

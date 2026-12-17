@@ -63,6 +63,10 @@ aws-sigv4 = { version = "1", features = ["http1"] }
 # The signing identity `aws-sigv4` takes: this registry's own ephemeral download-plane key.
 aws-credential-types = "1"
 
+[dev-dependencies]
+# The relayed connection of registry_v2_proxied_connections.
+tokio = { workspace = true, features = ["io-util", "net"] }
+
 [build-dependencies]
 emulator-core-build-support = { workspace = true }
 

@@ -171,10 +171,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // the permissions for this role" ("Using service-linked roles", IAM User Guide),
         // and recorded behaviour agrees: the trust-policy update of a service-linked role
         // is refused `UnmodifiableEntity` and the description update that follows it is
-        // served. Which is why this operation resolves such a role through the reading
-        // every protection in this crate shares
-        // (`crate::state::addressed_role_path`) even where the account holds no record of
-        // it yet.
+        // served. The role is resolved through the reading every protection in this crate
+        // shares (`crate::state::addressed_role_path`), so the ARN the request is
+        // authorized against carries the path the role is held under.
         let key = crate::state::name_key(&input.role_name);
         let addressed_path = store.addressed_role_path(&input.role_name);
 
@@ -198,18 +197,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             &resource,
             &format!("role {}", input.role_name),
         )?;
-        // The record the description is written on: the account's own where there is one,
-        // and otherwise the record the owning service keeps provisioned, which THIS call
-        // makes the account's record of the role — the write the operation's own contract
-        // mandates is what materialises it, and every other member of that record is the
-        // service's own, carried over unchanged. A name neither the account nor any
-        // service holds "referenced a resource entity that does not exist".
-        if !store.roles.contains_key(&key) {
-            let provisioned = store.provisioned_role(&input.role_name);
-            if let Some(provisioned) = provisioned {
-                store.roles.insert(key.clone(), provisioned);
-            }
-        }
+        // fork: the record the description is written on is the account's own, and only
+        // that. A service-linked role exists only once it was created
+        // (`CreateServiceLinkedRole`, or the service creating it on first use), so a name
+        // the account holds no role under, a published service-linked role name included,
+        // "referenced a resource entity that does not exist", like AWS answers.
         let Some(role) = store.roles.get_mut(&key) else {
             return Err(UpdateRoleDescriptionErrorModeled::NoSuchEntityException(
                 NoSuchEntityException {

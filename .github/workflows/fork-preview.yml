@@ -28,6 +28,11 @@ jobs:
       contents: write
     env:
       VERSION: ${{ inputs.version }}
+      # The limits fork-acceptance.yml builds with. Without them a build with no cache took the
+      # runner down after 50 minutes (run 49514925976).
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: The version is a pre-release tag
         run: |

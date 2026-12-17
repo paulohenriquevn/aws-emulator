@@ -309,6 +309,25 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
         let tags = collect_tags(input.tags.as_deref())?;
 
+        // fork: Elastic Load Balancing "creates this role for you when you create a load
+        // balancer", a Classic Load Balancer included, and "for Elastic Load Balancing to
+        // create a service-linked role on your behalf, you must have the required
+        // permissions" ("Elastic Load Balancing service-linked role", Elastic Load Balancing
+        // User Guide). The same role and the same decision as the ELBv2 create
+        // (`iam:CreateServiceLinkedRole`, `iam:AWSServiceName` =
+        // elasticloadbalancing.amazonaws.com), taken BEFORE this store is locked and before
+        // anything is stored, so a refusal leaves nothing behind. The refusal is
+        // `AccessDenied` (403) naming the action and the role ARN, as the ELBv2 create
+        // answers it; the model declares no error for it.
+        ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+            &*self.engine,
+            Some(ctx),
+            ::service_com_amazonaws_elasticloadbalancingv2_elasticloadbalancing_v10::state::SERVICE_LINKED_ROLE_PRINCIPAL,
+            ::service_com_amazonaws_elasticloadbalancingv2_elasticloadbalancing_v10::state::SERVICE_LINKED_ROLE_NAME,
+            None,
+        )
+        .map_err(|denied| CreateLoadBalancerError::access_denied(denied.message))?;
+
         let mut guard = state.lock();
         // A load balancer is a regional resource: the name must be unique, and the
         // quota is counted, within THIS request's region. The checks READ the region's

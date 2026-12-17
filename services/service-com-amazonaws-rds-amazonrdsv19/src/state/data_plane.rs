@@ -304,6 +304,28 @@ impl ComAmazonawsRdsAmazonrdsv19State {
         self.db_engine_endpoints.get(key)
     }
 
+    /// fork: the PostgreSQL containers of the DB instances in `region` whose DB parameter
+    /// group is `group` (lowercased, as groups are stored), which a change to a dynamic
+    /// parameter of that group reaches at once.
+    #[must_use]
+    pub fn postgres_containers_of_parameter_group(
+        &self,
+        region: &str,
+        group: &str,
+    ) -> Vec<Arc<postgres_container::PostgresContainer>> {
+        self.db_instances
+            .iter()
+            .filter(|((instance_region, _), record)| {
+                instance_region == region
+                    && record
+                        .db_parameter_group_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(group))
+            })
+            .filter_map(|(key, _)| self.engine_endpoint(key).and_then(|endpoint| endpoint.container().cloned()))
+            .collect()
+    }
+
     /// End every session open on the DB instance `key` names. Does nothing for an
     /// instance with no engine endpoint.
     pub fn sever_engine_sessions(&self, key: &RegionalKey) {

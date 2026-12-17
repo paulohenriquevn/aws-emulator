@@ -787,6 +787,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             Ok(resolved) => resolved,
             Err(message) => return Err(invalid_value(message)),
         };
+        // fork: ElastiCache creates AWSServiceRoleForElastiCache on the account's first use
+        // (see [`crate::state::ensure_elasticache_service_linked_role`]), decided for THIS
+        // caller before this store is locked and before anything is written.
+        crate::state::ensure_elasticache_service_linked_role(&*self.engine, ctx)
+            .map_err(CreateReplicationGroupError::access_denied)?;
         // `KmsKeyId` is "the ID of the KMS key used to encrypt the disk in the
         // cluster" and the group REPORTS it for the rest of its life, so the
         // identifier the request named is resolved to the key's own ARN before it

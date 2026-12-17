@@ -174,15 +174,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         let mut store = state.lock();
 
         // IAM entity names "are not distinguished by case", so the role is found under
-        // the case-folded name whatever case the request spelled it in. A role name AWS
-        // PUBLISHES for a service still names a role — the one that service keeps
-        // provisioned, which `GetRole` reports — so its path is read from there rather
-        // than the name being called unknown, exactly as `PutRolePermissionsBoundary`
-        // resolves the same member.
+        // the case-folded name whatever case the request spelled it in, exactly as
+        // `PutRolePermissionsBoundary` resolves the same member.
         let role_key = crate::state::name_key(&input.role_name);
-        // Which role the request addresses, and under which path the account or the
-        // owning service holds it: the one reading in `crate::state` every protection in
-        // this crate shares (`addressed_role_path`).
+        // Which role the request addresses, and under which path the account holds it:
+        // the one reading in `crate::state` every protection in this crate shares
+        // (`addressed_role_path`).
         let addressed_path = store.addressed_role_path(&input.role_name);
 
         // IAM authorizes its own API: the signing principal's identity-based policies are
@@ -240,9 +237,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // permissions — rather than the role, which is there, and names that principal by
         // its own unique id (`crate::state::principal_has_no_scope`).
         //
-        // A path the account holds no record under is one of the roles a SERVICE keeps
-        // provisioned, every one of which is filed under the reserved path the protection
-        // above has already refused, so the account's own record is what is left here — read
+        // The account's own record, the one the path above was read from, is read here
         // ONCE, as `DeleteUserPermissionsBoundary` reads a user's, with both refusals and
         // the write taken from that one borrow.
         let Some(role) = store.roles.get_mut(&role_key) else {

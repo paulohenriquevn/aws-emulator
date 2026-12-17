@@ -254,6 +254,19 @@ const TAG_KEYS_KEY: &str = "aws:TagKeys";
 /// this gate's to make.
 const POLICY_ARN_KEY: &str = "iam:PolicyARN";
 
+/// fork: the IAM-specific condition key carrying the service principal a request creates a
+/// service-linked role for, `iam:AWSServiceName`, which filters access by the AWS service
+/// the role is attached to (Service Authorization Reference, "Actions, resources, and
+/// condition keys for AWS Identity and Access Management", `CreateServiceLinkedRole`).
+///
+/// It is the value of `CreateServiceLinkedRole`'s own `AWSServiceName` parameter, and for a
+/// SERVICE that creates its role on first use, the principal that service links the role
+/// to: the decision AWS makes for the caller of that service's create is the same one
+/// ("Service-linked role permissions", IAM User Guide). Filled and declared only by the
+/// call sites that create a service-linked role ([`authorize_service_linked_role`]); every
+/// other call leaves it undeclared, for the reason [`POLICY_ARN_KEY`] gives.
+const AWS_SERVICE_NAME_KEY: &str = "iam:AWSServiceName";
+
 /// The condition key carrying the ADDRESS the request was made from: "`aws:SourceIp` —
 /// the requester's IP address", which is what an IP clause compares against.
 const SOURCE_IP_KEY: &str = "aws:SourceIp";
@@ -450,6 +463,7 @@ fn request_context(
     resource: &str,
     written: WrittenTags<'_>,
     policy_arn: Option<&str>,
+    aws_service_name: Option<&str>,
     source_ip: String,
 ) -> (Vec<(String, String)>, Vec<&'static str>) {
     let mut context = Vec::new();
@@ -493,6 +507,14 @@ fn request_context(
     if let Some(policy_arn) = policy_arn {
         context.push((POLICY_ARN_KEY.to_string(), policy_arn.to_string()));
         published.push(POLICY_ARN_KEY);
+    }
+    // fork: the service a service-linked role is created for, for a call that creates one,
+    // read off the request (or off the service creating its own role on first use), so a
+    // grant scoped with `"StringEquals": {"iam:AWSServiceName": "<principal>"}` permits
+    // exactly the services it names.
+    if let Some(aws_service_name) = aws_service_name {
+        context.push((AWS_SERVICE_NAME_KEY.to_string(), aws_service_name.to_string()));
+        published.push(AWS_SERVICE_NAME_KEY);
     }
     // Where the call came from, read from the connection the same way every request's
     // source address is read here ([`source_address`]).
@@ -562,7 +584,7 @@ pub fn authorize_written(
     named_as: &str,
     written: WrittenTags<'_>,
 ) -> Result<(), AccessDenied> {
-    authorize_request(store, ctx, action, resource, named_as, written, None)
+    authorize_request(store, ctx, action, resource, named_as, written, None, None)
 }
 
 /// [`authorize_named`] for a call that NAMES A MANAGED POLICY — the managed-policy
@@ -593,12 +615,46 @@ pub fn authorize_policy_attachment(
         named_as,
         WrittenTags::None,
         Some(policy_arn),
+        None,
+    )
+}
+
+/// fork: whether the caller may create the service-linked role `resource` (its ARN) for
+/// the service `aws_service_name`: the `iam:CreateServiceLinkedRole` decision, with
+/// `iam:AWSServiceName` in the condition context.
+///
+/// Two call sites reach it. `CreateServiceLinkedRole` itself, with the request's
+/// `AWSServiceName`; and a SERVICE that creates its own service-linked role the first time
+/// the account uses it ([`super::ensure_service_linked_role`]), with the caller of THAT
+/// service's create: "you must configure permissions to allow an IAM entity (such as a
+/// user, group, or role) to create, edit, or delete a service-linked role" ("Using roles
+/// for Amazon EKS clusters"), and "for Elastic Load Balancing to create a service-linked
+/// role on your behalf, you must have the required permissions" ("Elastic Load Balancing
+/// service-linked role"); both point at "Service-linked role permissions", IAM User Guide.
+/// `named_as` is how the refusal names the role.
+pub fn authorize_service_linked_role(
+    store: &IamState,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+    resource: &str,
+    named_as: &str,
+    aws_service_name: &str,
+) -> Result<(), AccessDenied> {
+    authorize_request(
+        store,
+        ctx,
+        CREATE_SERVICE_LINKED_ROLE,
+        resource,
+        named_as,
+        WrittenTags::None,
+        None,
+        Some(aws_service_name),
     )
 }
 
 /// The ONE decision every spelling above reaches, handed everything the REQUEST itself
-/// contributes to the condition context: the tags it writes and the managed policy it
-/// names (see [`request_context`]).
+/// contributes to the condition context: the tags it writes, the managed policy it
+/// names and the service a service-linked role is created for (see [`request_context`]).
+#[allow(clippy::too_many_arguments)]
 fn authorize_request(
     store: &IamState,
     ctx: &::smithy_server_runtime::OperationContext<'_>,
@@ -607,6 +663,7 @@ fn authorize_request(
     named_as: &str,
     written: WrittenTags<'_>,
     policy_arn: Option<&str>,
+    aws_service_name: Option<&str>,
 ) -> Result<(), AccessDenied> {
     let access_key_id = ::engine::extract_akid(&ctx.parts().headers);
     // A credential this account holds no IAM user for carries no identity-based
@@ -626,6 +683,7 @@ fn authorize_request(
         resource,
         written,
         policy_arn,
+        aws_service_name,
         source_address(ctx.parts()),
     );
 
@@ -941,6 +999,8 @@ pub fn delegation_permission_check(
             WrittenTags::None,
             // An ask is an `(action, resource)` pair read out of a policy document, not a
             // call: it carries no request parameter, so no managed policy ARN either.
+            None,
+            // fork: nor a service a service-linked role is created for.
             None,
             source_address(ctx.parts()),
         );

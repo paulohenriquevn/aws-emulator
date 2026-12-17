@@ -100,6 +100,11 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { workspace = t
 # (`src/state/host_counts.rs`). Both run off a clock with no request to carry a callback, so
 # they reach that service's own store on the shared engine.
 service-com-amazonaws-ec2-amazonec2 = { workspace = true }
+# fork: IAM's store, where the service-linked role `CreateLoadBalancer` creates on the
+# account's first load balancer is written, and the `iam:CreateServiceLinkedRole` decision
+# made for its caller (`ensure_service_linked_role`). IAM depends on no service crate, so
+# this adds no cycle.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

@@ -18,11 +18,14 @@
 #   5. an image copied into the emulator's ECR runs in a pod that names it at the emulator's
 #      address and has no imagePullSecret: the node trusts the emulator's CA for the
 #      registry and its kubelet gets the registry's token from the provisioner;
-#   6. a principal with no access entry is refused, and deleting the cluster deletes its
+#   6. the unmodified EBS CSI driver provisions, attaches and mounts a volume, and no loop
+#      device outlives a detach, a killed provisioner, a dead node or a failed attach
+#      (e2e-volumes.sh);
+#   7. a principal with no access entry is refused, and deleting the cluster deletes its
 #      kind cluster.
 #
 # Usage: fork/eks-provisioner/e2e.sh <emulator-binary> <provisioner-binary>
-# Needs docker, kind, kubectl, aws (CLI v2), curl and jq. It touches only the kind cluster
+# Needs docker, kind, kubectl, helm, aws (CLI v2), curl, jq, losetup, and root or sudo. It touches only the kind cluster
 # and the Docker network it creates, so it runs beside another emulator and provisioner
 # on the same host: set E2E_PORT and E2E_WEBHOOK_PORT to ports they do not use.
 set -euo pipefail
@@ -37,12 +40,18 @@ REGION=us-east-1
 CLUSTER=e2e
 NODEGROUP=workers
 NODEGROUP_SIZE=2
-VERSION=1.34
+VERSION=1.37
 EMULATOR_NETWORK=aws-emulator-e2e
 EMULATOR_CIDR=172.30.0.0/16
 GATEWAY=172.30.0.1
 VPC_CIDR=10.42.0.0/16
-AWS_CLI_IMAGE=public.ecr.aws/aws-cli/aws-cli:2.37.8
+# The IRSA probe's image comes from ECR Public, pinned by digest in fork/ci/images.env. The
+# pod runs it under its ECR Public name; AWS_CLI_PULL says where the host pulls it from, which
+# in CI is a copy on GHCR, because ECR Public throttles GitHub's runners.
+# shellcheck source=fork/ci/images.env
+. "$(cd "$(dirname "$0")" && pwd)/../ci/images.env"
+AWS_CLI_IMAGE=${AWS_CLI_PIN%@*}
+AWS_CLI_PULL=${AWS_CLI_PULL:-$AWS_CLI_PIN}
 # crane copies the probe image into the emulator's ECR, and is that image too: it comes from
 # GCR, which does not throttle GitHub's runners as ECR Public does, and its largest layer is
 # under the emulator's default 16 MiB request body cap.
@@ -63,7 +72,7 @@ fail() {
 wait_for() { local tries=$1; shift; for _ in $(seq "$tries"); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 
 cleanup() {
-  [[ -n ${PROVISIONER_PID:-} ]] && kill "$PROVISIONER_PID" 2>/dev/null || true
+  [[ -n ${PROVISIONER_PID:-} ]] && stop_provisioner -TERM
   kind get clusters 2>/dev/null | grep -qx "eks-$REGION-$CLUSTER" && { kind delete cluster --name "eks-$REGION-$CLUSTER" >>"$LOG" 2>&1 || true; }
   [[ -n ${EMU_PID:-} ]] && kill "$EMU_PID" 2>/dev/null || true
   if [[ -n ${VPC:-} ]]; then
@@ -89,8 +98,20 @@ wait_for 30 curl -sf --cacert "$EMU_DIR/ca.pem" "$AWS_ENDPOINT_URL/__admin/healt
 export AWS_CA_BUNDLE=$EMU_DIR/ca.pem AWS_SHARED_CREDENTIALS_FILE=$EMU_DIR/emulator_credentials AWS_CONFIG_FILE=$EMU_DIR/config
 export AWS_REGION=$REGION AWS_DEFAULT_REGION=$REGION AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
 
-"$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >"$WORK/provisioner.log" 2>&1 &
-PROVISIONER_PID=$!
+# An attached volume is a loop device, which takes root.
+AS_ROOT=()
+[[ $(id -u) == 0 ]] || AS_ROOT=(sudo -n)
+start_provisioner() {
+  # Each variable by name: the runner's sudo (sudo-rs) ignores -E.
+  local environment
+  mapfile -t environment < <(env | grep -E '^(AWS_[A-Z_]+|POD_IDENTITY_WEBHOOK_IMAGE|HOME|PATH|SSL_CERT_FILE)=')
+  "${AS_ROOT[@]}" env "${environment[@]}" "$PROVISIONER" --regions "$REGION" --state-dir "$WORK/provisioner" --listen ":${E2E_WEBHOOK_PORT:-9598}" --interval 2s >>"$WORK/provisioner.log" 2>&1 &
+  PROVISIONER_PID=$!
+  sleep 3
+  kill -0 "$PROVISIONER_PID" 2>/dev/null || "${AS_ROOT[@]}" kill -0 "$PROVISIONER_PID" 2>/dev/null || fail "the provisioner stopped as it started; see $WORK/provisioner.log"
+}
+stop_provisioner() { "${AS_ROOT[@]}" pkill "$1" -f "^$PROVISIONER --regions" || true; }
+start_provisioner
 say "emulator at $AWS_ENDPOINT_URL, provisioner pid $PROVISIONER_PID"
 
 # --- 2. The cluster, as Terraform creates it -----------------------------------------------
@@ -140,6 +161,29 @@ IRSA_ROLE=$(aws iam create-role --role-name "$CLUSTER-irsa" --query Role.Arn --o
   jq -cn --arg provider "$PROVIDER" --arg federated "arn:aws:iam::$ACCOUNT:oidc-provider/$PROVIDER" \
     '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{Federated:$federated},Action:"sts:AssumeRoleWithWebIdentity",
       Condition:{StringEquals:{($provider+":sub"):"system:serviceaccount:irsa:irsa-probe",($provider+":aud"):"sts.amazonaws.com"}}}]}')")
+# preload_image <image the pods run> <registry/repository:tag@digest to pull it by>
+# The host pulls the image once, by digest, and loads it into every node, so no node asks ECR
+# Public for it. Docker pulls by repository@digest, without the tag, and the image is then
+# tagged with the name the pods use. Imported with the node's own platform only: the host's
+# Docker holds only its own platform of a multi-platform image.
+preload_image() {
+  local image=$1 pull=${2%@*} attempt node node_platform
+  pull=${pull%:*}@${2##*@}
+  for attempt in 1 2 3 4 5; do
+    docker pull -q "$pull" >>"$LOG" 2>&1 && break
+    [[ $attempt == 5 ]] && fail "pulling $pull; see $LOG"
+    say "pulling $pull failed (attempt $attempt), retrying"
+    sleep $((attempt * 15))
+  done
+  docker tag "$pull" "$image" >>"$LOG" 2>&1 || fail "tagging $pull as $image; see $LOG"
+  node_platform=linux/$(docker version -f '{{.Server.Arch}}')
+  for node in $(kind get nodes --name "eks-$REGION-$CLUSTER"); do
+    docker save "$image" | docker exec -i "$node" ctr --namespace=k8s.io images import --platform "$node_platform" \
+      --digests --snapshotter=overlayfs - >>"$LOG" 2>&1 || fail "loading $image into the node $node; see $LOG"
+  done
+}
+preload_image "$AWS_CLI_IMAGE" "$AWS_CLI_PULL"
+say "the probe image is loaded into the nodes"
 kubectl create namespace irsa >>"$LOG"
 kubectl -n irsa create serviceaccount irsa-probe >>"$LOG"
 kubectl -n irsa annotate serviceaccount irsa-probe "eks.amazonaws.com/role-arn=$IRSA_ROLE" >>"$LOG"
@@ -196,7 +240,11 @@ expected=$(docker run --rm "$CRANE_IMAGE" version)
 [[ $(kubectl -n pull logs pull-probe) == "$expected" ]] || fail "the pull probe printed $(kubectl -n pull logs pull-probe), not $expected"
 say "a pod with no imagePullSecret runs $REGISTRY/e2e/pull-probe:e2e"
 
-# --- 6. Access entries decide, and deletion tears down -------------------------------------
+# --- 6. EBS volumes ------------------------------------------------------------------------
+# shellcheck source=fork/eks-provisioner/e2e-volumes.sh
+. "$(cd "$(dirname "$0")" && pwd)/e2e-volumes.sh"
+
+# --- 7. Access entries decide, and deletion tears down -------------------------------------
 OUTSIDER=$(aws iam create-role --role-name outsider --assume-role-policy-document \
   "$(jq -cn '{Version:"2012-10-17",Statement:[{Effect:"Allow",Principal:{AWS:"arn:aws:iam::000000000000:root"},Action:"sts:AssumeRole"}]}')" --query Role.Arn --output text)
 read -r key secret session < <(aws sts assume-role --role-arn "$OUTSIDER" --role-session-name e2e \
@@ -223,4 +271,6 @@ aws eks delete-cluster --name "$CLUSTER" >>"$LOG"
 aws eks wait cluster-deleted --name "$CLUSTER"
 wait_for 60 bash -c "! kind get clusters 2>/dev/null | grep -qx eks-$REGION-$CLUSTER" || fail "the kind cluster outlived the EKS cluster"
 say "deleting the cluster deleted its kind cluster"
+[[ $(all_loops) == "$LOOPS_BEFORE" ]] || fail "the host's loop devices changed: before [$LOOPS_BEFORE], after [$(all_loops)]"
+say "no loop device outlived the cluster"
 say "PASS"

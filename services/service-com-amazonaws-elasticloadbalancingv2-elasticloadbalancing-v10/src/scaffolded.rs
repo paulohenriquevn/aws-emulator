@@ -229,6 +229,35 @@ pub static VALIDATION_ERROR_SCHEMA: Schema = Schema::new_struct(
     &[&VALIDATION_ERROR_MESSAGE],
 );
 
+/// fork: the `message` member of the synthetic `AccessDenied` error shape.
+static ACCESS_DENIED_MESSAGE: Schema = Schema::new_member(
+    ShapeId::from_static(
+        "smithy.framework#AccessDenied$message",
+        "smithy.framework",
+        "message",
+    ),
+    ShapeType::String,
+    "message",
+    0,
+)
+.with_xml_name("Message");
+
+/// fork: schema for the synthetic `AccessDenied` error shape.
+///
+/// In the `smithy.framework` namespace for the same reason as `NotImplemented`: the shape
+/// is not in this service's model, so it must not collide with a modeled one. It exists
+/// because `AccessDenied` (HTTP 403) is the Query API error code an authorization refusal
+/// carries, and no operation's model declares it.
+pub static ACCESS_DENIED_SCHEMA: Schema = Schema::new_struct(
+    ShapeId::from_static(
+        "smithy.framework#AccessDenied",
+        "smithy.framework",
+        "AccessDenied",
+    ),
+    ShapeType::Structure,
+    &[&ACCESS_DENIED_MESSAGE],
+);
+
 /// An operation's error channel: either the synthetic scaffold signal, or one of the
 /// operation's own modeled errors.
 #[derive(Debug)]
@@ -248,6 +277,11 @@ pub enum Scaffolded<E> {
     /// `MalformedQueryString` rather than `ValidationException`, so a client
     /// matching on the error code there sees two codes for one logical failure.
     ValidationException(ValidationException),
+    /// fork: the caller may not perform an action the request needs, with HTTP 403 and the
+    /// error code `AccessDenied`, the code an authorization refusal carries on the Query
+    /// API. Elastic Load Balancing answers it when the caller may not create the service-linked role its
+    /// create needs (see the operation that answers it).
+    AccessDenied(ValidationException),
     /// The request was refused as invalid, with HTTP 400 and the error code
     /// `ValidationError` — the code THIS service answers an input it cannot accept
     /// with, and the one its clients branch on. The payload is the same single
@@ -260,6 +294,12 @@ impl<E> Scaffolded<E> {
     /// The scaffold signal for `operation`.
     pub fn not_implemented(operation: &str) -> Self {
         Self::NotImplemented(NotImplemented::new(operation))
+    }
+
+    /// fork: refuse the request with HTTP 403 `AccessDenied`. Say who was refused, which
+    /// action and which resource, because that is what the caller has to change.
+    pub fn access_denied(message: impl Into<String>) -> Self {
+        Self::AccessDenied(ValidationException::new(message))
     }
 
     /// Refuse the request as invalid, with HTTP 400 `ValidationException`.
@@ -301,6 +341,7 @@ impl<E: std::fmt::Display> std::fmt::Display for Scaffolded<E> {
             Self::NotImplemented(e) => write!(f, "{e}"),
             Self::Modeled(e) => write!(f, "{e}"),
             Self::ValidationException(e) => write!(f, "{e}"),
+            Self::AccessDenied(e) => write!(f, "{e}"),
             Self::ValidationError(e) => write!(f, "{e}"),
         }
     }
@@ -314,6 +355,7 @@ impl<E: std::error::Error + 'static> std::error::Error for Scaffolded<E> {
             Self::NotImplemented(e) => e.source(),
             Self::Modeled(e) => e.source(),
             Self::ValidationException(e) => e.source(),
+            Self::AccessDenied(e) => e.source(),
             Self::ValidationError(e) => e.source(),
         }
     }
@@ -329,6 +371,7 @@ impl<E: OperationError> OperationError for Scaffolded<E> {
             Self::NotImplemented(e) => e,
             Self::Modeled(e) => e.as_serializable(),
             Self::ValidationException(e) => e,
+            Self::AccessDenied(e) => e,
             Self::ValidationError(e) => e,
         }
     }
@@ -338,6 +381,7 @@ impl<E: OperationError> OperationError for Scaffolded<E> {
             Self::NotImplemented(_) => &NOT_IMPLEMENTED_SCHEMA,
             Self::Modeled(e) => e.variant_schema(),
             Self::ValidationException(_) => &VALIDATION_EXCEPTION_SCHEMA,
+            Self::AccessDenied(_) => &ACCESS_DENIED_SCHEMA,
             Self::ValidationError(_) => &VALIDATION_ERROR_SCHEMA,
         }
     }
@@ -351,6 +395,7 @@ impl<E: OperationError> OperationError for Scaffolded<E> {
             Self::NotImplemented(_) => "NotImplemented",
             Self::Modeled(e) => e.shape_name(),
             Self::ValidationException(_) => "ValidationException",
+            Self::AccessDenied(_) => "AccessDenied",
             Self::ValidationError(_) => VALIDATION_ERROR,
         }
     }
@@ -364,6 +409,8 @@ impl<E: OperationError> OperationError for Scaffolded<E> {
             Self::NotImplemented(_) => 501,
             Self::Modeled(e) => e.http_status(),
             Self::ValidationException(_) => 400,
+            // fork: the status AWS answers an authorization refusal with.
+            Self::AccessDenied(_) => 403,
             Self::ValidationError(_) => 400,
         }
     }
@@ -377,6 +424,9 @@ impl<E: OperationError> OperationError for Scaffolded<E> {
             Self::Modeled(e) => e.query_error_code(),
             // Same reason: neither synthetic shape carries an `awsQueryError` trait.
             Self::ValidationException(_) => None,
+            // fork: the synthetic shape carries no `awsQueryError` trait, and the `<Code>`
+            // it renders from `shape_name` is already the code AWS answers with.
+            Self::AccessDenied(_) => None,
             // Same reason again: the `<Code>ValidationError</Code>` the envelope renders
             // comes from [`OperationError::shape_name`] above, not from a modelled trait,
             // and it IS the code AWS answers with — so there is nothing to override.

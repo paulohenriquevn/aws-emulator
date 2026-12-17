@@ -38,6 +38,11 @@ service-com-amazonaws-ec2-amazonec2 = { path = "../service-com-amazonaws-ec2-ama
 # write. Shared with the ELBv2 crate, which this front door serves on the endpoint the two
 # models share, so one endpoint cannot answer two envelopes.
 service-common = { path = "../common" }
+# fork: IAM's store, where the service-linked role a Classic `CreateLoadBalancer` creates on
+# the account's first load balancer is written, and the `iam:CreateServiceLinkedRole`
+# decision made for its caller (`ensure_service_linked_role`). IAM depends on no service
+# crate, so this adds no cycle.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

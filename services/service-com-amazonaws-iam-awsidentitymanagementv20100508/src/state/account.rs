@@ -665,24 +665,6 @@ pub struct ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// `GetServiceLinkedRoleDeletionStatus` is what reports one entry. A finished task
     /// stays readable, up to [`MAX_RETAINED_SERVICE_LINKED_ROLE_DELETION_TASKS`] of them.
     pub service_linked_role_deletions: BTreeMap<String, ServiceLinkedRoleDeletionTask>,
-    /// The service-linked role names the account has asked IAM to DELETE, by
-    /// [`name_key`] of the role name.
-    ///
-    /// A `DeleteServiceLinkedRole` submit is the account saying that service-linked role
-    /// is to be gone, so from then on nothing reports a role under that name: the
-    /// account's own record is removed, and the record the OWNING SERVICE keeps
-    /// provisioned under a published name ([`service_provisioned_role`]) is withdrawn
-    /// here — otherwise the derived record would step straight back in and a client
-    /// waiting for the role to disappear (the documented pattern, since the name is
-    /// fixed per service principal) would wait forever.
-    ///
-    /// A name is taken out of this set by a role being CREATED under it again
-    /// ([`insert_service_linked_role`]), which is what makes the set a record of what the
-    /// account has given up rather than a permanent ban. Only a name some service
-    /// publishes is held, so the set is bounded by
-    /// [`PUBLISHED_SERVICE_LINKED_ROLE_NAMES`]
-    /// ([`Self::withdraw_provisioned_role`]).
-    pub withdrawn_service_provisioned_roles: BTreeSet<String>,
     /// Monotonic counter feeding every report job's `JobId`
     /// ([`next_access_report_job_id`](Self::next_access_report_job_id) and
     /// [`next_service_last_accessed_job_id`](Self::next_service_last_accessed_job_id)).
@@ -808,7 +790,6 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
             organizations_access_reports: BTreeMap::new(),
             service_last_accessed_reports: BTreeMap::new(),
             service_linked_role_deletions: BTreeMap::new(),
-            withdrawn_service_provisioned_roles: BTreeSet::new(),
             report_job_seq: 0,
             service_linked_role_deletion_seq: 0,
             delegation_request_id_seq: 0,
@@ -863,8 +844,7 @@ fn ambient_user() -> User {
 /// Nothing in this account created such a record, so there is no creation instant to
 /// report, and reading the clock would answer a different `CreateDate` on every fresh
 /// process. A FIXED instant keeps it stable, and the epoch is the value this repository
-/// already gives a record nothing created — the same choice
-/// [`SERVICE_PROVISIONED_ROLE_CREATE_MILLIS`] states for a service-linked role.
+/// already gives a record nothing created.
 ///
 /// Shared with [`super::credential_report`], which reports the account's root user: that
 /// user is the account itself, which nothing here created either, so its reported creation
@@ -1266,10 +1246,9 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
     }
 
     /// The PATH of the role `role_name` names, as every operation that PROTECTS a
-    /// service-linked role resolves it: the account's own record first, and failing that
-    /// the record the owning service keeps provisioned under a published service-linked
-    /// role name ([`service_provisioned_role`]). `None` when neither holds a role under
-    /// that name — "a resource entity that does not exist".
+    /// service-linked role resolves it: the account's own record, the only place a role
+    /// exists (a service-linked role included, once it was created). `None` when the
+    /// account holds no role under that name: "a resource entity that does not exist".
     ///
     /// The ONE reading of "which role does this request address, and is it a role only
     /// AWS may change", so the protection cannot drift per handler: `DeleteRole`,
@@ -1279,51 +1258,10 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
     ///
     /// A READ: the store is only consulted.
     pub fn addressed_role_path(&self, role_name: &str) -> Option<String> {
+        // fork: a published service-linked role name nobody created resolves no role.
         self.roles
             .get(&name_key(role_name))
             .map(|role| role.path.clone())
-            .or_else(|| self.provisioned_role(role_name).map(|role| role.path))
-    }
-
-    /// The role the OWNING SERVICE keeps provisioned under the published name
-    /// `role_name` ([`service_provisioned_role`]), unless this ACCOUNT has asked for that
-    /// service-linked role to be deleted ([`Self::withdrawn_service_provisioned_roles`]),
-    /// in which case the account holds no role under that name and nothing reports one.
-    ///
-    /// The ONE place the derived record is resolved against the account's state, so every
-    /// operation that resolves a role beyond the account's own collection — the role
-    /// report, the description write and the protections, all of which reach it through
-    /// [`Self::addressed_role_path`] — agrees about whether a role exists under that name.
-    ///
-    /// A READ: the store is only consulted.
-    pub fn provisioned_role(&self, role_name: &str) -> Option<Role> {
-        if self
-            .withdrawn_service_provisioned_roles
-            .contains(&name_key(role_name))
-        {
-            return None;
-        }
-        service_provisioned_role(role_name)
-    }
-
-    /// Record that the account has given up the service-linked role keyed by `role_key`:
-    /// the record the owning service keeps provisioned under that name stops resolving
-    /// ([`Self::provisioned_role`]).
-    ///
-    /// Called by `DeleteServiceLinkedRole`, the operation through which the account asks
-    /// for such a role to be gone, and undone by a role being created under that name
-    /// again ([`insert_service_linked_role`]).
-    ///
-    /// Only a name some service PUBLISHES is recorded, because only such a name resolves
-    /// a provisioned record at all — which is also what bounds the set: it can never hold
-    /// more entries than [`PUBLISHED_SERVICE_LINKED_ROLE_NAMES`] has rows, however many
-    /// names submits are made for.
-    pub fn withdraw_provisioned_role(&mut self, role_key: &str) {
-        if published_service_linked_role(role_key).is_none() {
-            return;
-        }
-        self.withdrawn_service_provisioned_roles
-            .insert(name_key(role_key));
     }
 
     /// The groups the user keyed by `user_key` belongs to, by the key
@@ -1816,7 +1754,7 @@ impl ComAmazonawsIamAwsidentitymanagementv20100508State {
     /// ARN carrying another path, another account or another resource type names no
     /// identity of this account's. The collection is read from the STORE alone, the
     /// way every other report of the account's record of an identity's attachments
-    /// answers (see [`service_provisioned_role`]), and it writes nothing.
+    /// answers, and it writes nothing.
     pub fn principal_sourced_policies(&self, arn: &str) -> Option<Vec<SourcedPolicy>> {
         let source = parse_entity_arn(arn)?;
         let key = name_key(&source.name);

@@ -4644,6 +4644,46 @@ impl GlobalReplicationGroupRecord {
 /// is what `GlobalReplicationGroupMember$Status` reports.
 pub const STATUS_ASSOCIATED: &str = "associated";
 
+/// fork: the service principal Amazon ElastiCache's service-linked role is linked to, and
+/// the name AWS publishes for it ("Using Service-Linked Roles for Amazon ElastiCache",
+/// Amazon ElastiCache User Guide, whose policy statements scope
+/// `role/aws-service-role/elasticache.amazonaws.com/AWSServiceRoleForElastiCache*` with
+/// `iam:AWSServiceName` = elasticache.amazonaws.com).
+pub const SERVICE_LINKED_ROLE_PRINCIPAL: &str = "elasticache.amazonaws.com";
+
+/// fork: see [`SERVICE_LINKED_ROLE_PRINCIPAL`].
+pub const SERVICE_LINKED_ROLE_NAME: &str = "AWSServiceRoleForElastiCache";
+
+/// fork: bring AWSServiceRoleForElastiCache into the account the first time a cache is
+/// created, through IAM's `ensure_service_linked_role` (the one first-use creation every
+/// service shares), deciding `iam:CreateServiceLinkedRole` with `iam:AWSServiceName` =
+/// elasticache.amazonaws.com for the caller of `ctx`. ElastiCache asks that "this type of
+/// permissions policy" (`iam:CreateServiceLinkedRole` for elasticache.amazonaws.com) be
+/// granted "to the user who invokes mutative ElastiCache operations" ("Using identity-based
+/// policies (IAM policies) for Amazon ElastiCache", Example 4), because those operations
+/// create the role when the account lacks it. Call it with this store NOT held.
+///
+/// `Err` is the refusal's message, IAM's own wording naming the caller,
+/// `iam:CreateServiceLinkedRole` and the role ARN. AWS documents no error shape for this
+/// refusal and the model declares no access-denied error, so the operations answer it as
+/// `AccessDenied` (403), the code ElastiCache answers an authorization refusal with ("How do
+/// I troubleshoot failures when I create an ElastiCache cluster?", AWS re:Post Knowledge
+/// Center).
+pub fn ensure_elasticache_service_linked_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: &::smithy_server_runtime::OperationContext<'_>,
+) -> Result<(), String> {
+    ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state::ensure_service_linked_role(
+        engine,
+        Some(ctx),
+        SERVICE_LINKED_ROLE_PRINCIPAL,
+        SERVICE_LINKED_ROLE_NAME,
+        None,
+    )
+    .map(|_| ())
+    .map_err(|denied| denied.message)
+}
+
 /// This service's store in the shared engine: call it with a handler's `&*self.engine`.
 ///
 /// Answer `None` with a modelled server error, never with a fresh engine.

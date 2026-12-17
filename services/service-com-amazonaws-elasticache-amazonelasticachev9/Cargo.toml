@@ -63,6 +63,11 @@ service-common = { path = "../common" }
 # it is also mounted beside this one so a cache subnet group can be created in the subnets
 # the account has.
 service-com-amazonaws-ec2-amazonec2 = { workspace = true }
+# fork: IAM's store, where the service-linked role `CreateCacheCluster`,
+# `CreateReplicationGroup` and `CreateServerlessCache` create on the account's first use
+# are written, and the `iam:CreateServiceLinkedRole` decision made for their caller
+# (`ensure_service_linked_role`). IAM depends on no service crate, so this adds no cycle.
+service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 
 [build-dependencies]
 emulator-core-build-support = { workspace = true }

@@ -1775,9 +1775,9 @@ pub const POLICY_LANGUAGE_VERSION: &str = "2012-10-17";
 /// principal this list does not name falls back to the name
 /// `CreateServiceLinkedRole` derives.
 ///
-/// This is also the catalog of the roles the OWNING SERVICE keeps provisioned in
-/// the account ([`service_provisioned_role`]), which is why it lives beside the
-/// state rather than in one handler: the create and the read resolve one table.
+/// The catalog lives beside the state rather than in one handler so every reader of a
+/// published name resolves one table. It names the role a create assigns; it does not
+/// make a role exist: a service-linked role exists only once it was created.
 ///
 /// Source: the "Using service-linked roles for <service>" page of each service's own
 /// user guide, which names the role that service creates; AWS's "Amazon Web Services
@@ -1950,9 +1950,7 @@ pub fn published_service_linked_role_name(service_principal: &str) -> Option<&'s
 /// The inverse of [`published_service_linked_role_name`], matched the same way IAM
 /// resolves any entity name: "names are not distinguished by case"
 /// (`CreateRole$RoleName`), so a request spelling the name in any case addresses the
-/// same role, and the row carries the canonical spelling a read reports. The position
-/// comes back with it because it is what identifies the row to
-/// [`service_provisioned_role_id`].
+/// same role, and the row carries the canonical spelling a read reports.
 pub fn published_service_linked_role(
     role_name: &str,
 ) -> Option<(usize, &'static str, &'static str)> {
@@ -2110,13 +2108,84 @@ pub fn insert_service_linked_role(
             .or_default()
             .insert(policy.arn());
     }
-    // A role exists under this name again, so a deletion the account submitted earlier no
-    // longer withholds the record the owning service keeps provisioned under it
-    // ([`ComAmazonawsIamAwsidentitymanagementv20100508State::provisioned_role`]).
-    store
-        .withdrawn_service_provisioned_roles
-        .remove(&name_key(role_name));
     role
+}
+
+/// fork: bring the service-linked role `role_name`, linked to `service_principal`, into
+/// the account the first time a SERVICE needs it, as AWS does for the services that create
+/// their role when their first resource is created ("Create a service-linked role", IAM
+/// User Guide). Amazon EC2 Auto
+/// Scaling, Elastic Load Balancing, Amazon EKS, Amazon RDS, Amazon ElastiCache and
+/// Application Auto Scaling each document creating theirs on the create of their first
+/// resource ("Service-linked roles for Amazon EC2 Auto Scaling", "Elastic Load Balancing
+/// service-linked role", "Using roles for Amazon EKS clusters", "Using service-linked
+/// roles for Amazon RDS", "Using Service-Linked Roles for Amazon ElastiCache").
+///
+/// The ONE function every such service calls, with ITS OWN store NOT held (this takes
+/// IAM's). It answers `Ok(None)` and checks nothing when the account already holds a role
+/// under `role_name`, so only the first create pays for it; `Ok(None)` too when this
+/// emulator holds no IAM store, or when the account is at its role quota
+/// ([`MAX_ROLES_PER_ACCOUNT`]), where the role is left uncreated rather than failing the
+/// service's own create. Otherwise it writes the role through
+/// [`insert_service_linked_role`], so the record cannot differ from the one
+/// `CreateServiceLinkedRole` writes, attaches `attached_policy_arn` beside the policy that
+/// helper attaches (a service whose policy is not in [`SERVICE_LINKED_ROLE_POLICIES`]),
+/// and answers the role written.
+///
+/// AUTHORIZATION: with `ctx`, the request of the service's own create, the CALLER of that
+/// create must be allowed `iam:CreateServiceLinkedRole` on the role's ARN, decided as
+/// `CreateServiceLinkedRole` decides it, `iam:AWSServiceName` included
+/// ([`authorization::authorize_service_linked_role`]): "For Elastic Load Balancing to
+/// create a service-linked role on your behalf, you must have the required permissions"
+/// ("Elastic Load Balancing service-linked role"), and "you must have IAM permissions to
+/// create the service-linked role. Otherwise, the automatic creation fails"
+/// ("Service-linked roles for Amazon EC2 Auto Scaling"). A credential this account holds
+/// no identity for (the emulator's published credential) is allowed, as it is for every
+/// IAM decision.
+/// The refusal names the role by its ARN. Call it BEFORE the service creates its own
+/// resource, so a refusal leaves nothing behind. `None` skips the decision.
+pub fn ensure_service_linked_role<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    ctx: Option<&::smithy_server_runtime::OperationContext<'_>>,
+    service_principal: &str,
+    role_name: &str,
+    attached_policy_arn: Option<&str>,
+) -> Result<Option<Role>, crate::scaffolded::AccessDenied> {
+    let Some(state) = service_state(engine) else {
+        return Ok(None);
+    };
+    let key = name_key(role_name);
+    let mut store = state.lock();
+    if store.roles.contains_key(&key) {
+        return Ok(None);
+    }
+    if let Some(ctx) = ctx {
+        let arn = role_arn(&service_linked_role_path(service_principal), role_name);
+        authorization::authorize_service_linked_role(
+            &store,
+            ctx,
+            &arn,
+            &arn,
+            service_principal,
+        )?;
+    }
+    if store.roles.len() >= MAX_ROLES_PER_ACCOUNT {
+        return Ok(None);
+    }
+    let role = insert_service_linked_role(&mut store, service_principal, role_name, None);
+    if let Some(policy_arn) = attached_policy_arn {
+        store
+            .role_attached_policies
+            .entry(key)
+            .or_default()
+            .insert(policy_arn.to_string());
+    }
+    ::tracing::debug!(
+        service_principal = %service_principal,
+        role_arn = %role.arn,
+        "the service-linked role was created on the service's first use"
+    );
+    Ok(Some(role))
 }
 
 /// What every `DeletionTaskId` starts with: the fixed head of the format
@@ -2226,135 +2295,6 @@ pub fn service_linked_role_deletion_status(
 pub fn deletion_task_not_found() -> String {
     "Cannot find deletion status for given id.".to_string()
 }
-
-/// The `CreateDate` a service-provisioned role reports: the epoch.
-///
-/// Nothing in this account created the role — the service that owns it did, before
-/// any request this emulator served — so there is no creation instant to report, and
-/// a derived record that read the clock would answer a different `CreateDate` to
-/// every read. A FIXED instant keeps the record stable across reads, which is what a
-/// client polling for the role depends on, and the epoch is the value this
-/// repository already gives a derived record's timestamps: the xray crate's
-/// `default_sampling_rule` reports `CreatedAt`/`ModifiedAt` as the epoch "because
-/// nothing created it and nothing has modified it".
-const SERVICE_PROVISIONED_ROLE_CREATE_MILLIS: i64 = 0;
-
-/// The service-linked role the OWNING SERVICE keeps provisioned in the account under
-/// the name AWS publishes for it, or `None` when `role_name` is not one of those
-/// names.
-///
-/// A service-linked role "is a unique type of IAM role that is linked directly to an
-/// Amazon Web Services service … predefined by the service and includes all the
-/// permissions that the service requires"; the service, not the account, controls it
-/// ("to attach a policy to this service-linked role, you must make the request using
-/// the Amazon Web Services service that depends on this role",
-/// `CreateServiceLinkedRole`), and "only the service that depends on the
-/// service-linked role can modify or delete the role on your behalf"
-/// (`UnmodifiableEntityException`). For every service this emulator serves, that role
-/// is therefore already provisioned: the service provisions it on the account's
-/// behalf when the account uses the service, and no caller has to ask for it — which
-/// is why a client that waits for IAM to report one (the documented pattern before
-/// using a dependent resource) converges instead of spinning on `NoSuchEntity`.
-///
-/// DERIVED, never inserted into the store, exactly as this crate keeps AWS-managed
-/// policies out of [`ComAmazonawsIamAwsidentitymanagementv20100508State::policies`]:
-/// the record belongs to AWS rather than to the account, so the account's own
-/// collections stay the record of what the ACCOUNT holds, and no read writes
-/// anything. Every member is a pure function of the catalog row — the path and trust
-/// policy of the principal, the ARN of that path and name, an id keyed to the name
-/// ([`service_provisioned_role_id`]) and a fixed `CreateDate`
-/// ([`SERVICE_PROVISIONED_ROLE_CREATE_MILLIS`]) — so two reads answer the same
-/// record. A record the account creates for that name (`CreateServiceLinkedRole`)
-/// takes precedence: a reader looks in the store first.
-///
-/// NOT called directly by an operation: every resolution goes through
-/// [`ComAmazonawsIamAwsidentitymanagementv20100508State::provisioned_role`], which
-/// withholds the record once the ACCOUNT has asked for that service-linked role to be
-/// deleted — a role the account gave up is gone, and a client waiting for it to
-/// disappear before recreating it depends on that.
-///
-/// WHAT RESOLVES THROUGH THIS, and what deliberately does not:
-///
-/// * `GetRole` — the role REPORT — answers the account's own record where there is
-///   one and this derived record otherwise.
-/// * `UpdateRoleDescription` resolves it and MATERIALISES it as the account's own
-///   record, because a description is the one mutation of a service-linked role its
-///   account may make ("you can edit the description of a service-linked role" while
-///   "you cannot delete or edit the permissions for this role", "Using service-linked
-///   roles", IAM User Guide): the write that operation's contract mandates is what
-///   creates the record, every other member of which is the service's own, carried over
-///   from here.
-/// * The operations that PROTECT a service-linked role resolve it here for that
-///   protection: the role a service keeps provisioned is service-linked by
-///   construction, so a caller's attempt to change it is refused
-///   `UnmodifiableEntityException` ([`protected_role_message`]) rather than reported
-///   absent — the protection is about the ROLE, not about which record resolved it.
-///   `DeleteRole`, `UpdateAssumeRolePolicy`, `Put`/`DeleteRolePolicy`,
-///   `Attach`/`DetachRolePolicy`, `Add`/`RemoveRoleFromInstanceProfile` and the two
-///   boundary writes (`Put`/`DeleteRolePermissionsBoundary`) all read the addressed
-///   role's path through it.
-/// * `CreateServiceLinkedRole` still MINTS the account's own record for such a
-///   principal and answers 200 rather than refusing the name as taken. That is
-///   deliberate: the role a service predefines is not a record of the account's, and
-///   every client that follows a service's documented bootstrap (create the role,
-///   then read it back under the published name) depends on that create succeeding.
-///   The created record then supersedes this one for every later read.
-/// * The operations that report the ACCOUNT's own record of a role's attachments or
-///   change a member no protection covers (`UpdateRole`, `Get`/`DeleteRolePolicy`'s
-///   policy lookup, `Tag`/`UntagRole`, the `ListRole*` listings and `ListRoles`) keep
-///   answering from the store alone, so a name only this function resolves is still
-///   `NoSuchEntity` there: reporting the policies, tags or session settings a service
-///   keeps on its OWN role would mean inventing a catalog no model in this repository
-///   carries.
-pub fn service_provisioned_role(role_name: &str) -> Option<Role> {
-    let (row, service_principal, published_name) = published_service_linked_role(role_name)?;
-    let path = service_linked_role_path(service_principal);
-    Some(Role {
-        arn: role_arn(&path, published_name),
-        role_id: service_provisioned_role_id(row),
-        create_date: ::aws_smithy_types::DateTime::from_millis(
-            SERVICE_PROVISIONED_ROLE_CREATE_MILLIS,
-        ),
-        // The service that the role is linked to is the one that can assume it.
-        assume_role_policy_document: Some(service_linked_role_trust_policy(service_principal)),
-        // A role the service predefined carries no description of the account's, no
-        // permissions boundary and no tags of its own, and nothing in this account
-        // has assumed it, so there is no last-used activity to report.
-        description: None,
-        max_session_duration: Some(DEFAULT_MAX_SESSION_DURATION_SECONDS),
-        permissions_boundary: None,
-        tags: None,
-        role_last_used: None,
-        // Only a role created from a role template carries one
-        // (`smithy_query(query="shape", shape="Role")`), which this is not.
-        source_role_template: None,
-        role_name: published_name.to_string(),
-        path,
-    })
-}
-
-/// The `RoleId` of the service-provisioned role at position `row` of
-/// [`PUBLISHED_SERVICE_LINKED_ROLE_NAMES`]: an id minted by [`unique_id`], this
-/// module's one id minter, from the ROW rather than from a counter.
-///
-/// Keying it to the row is what makes it stable — the same name resolves the same row
-/// and so reads the same id, call after call — and distinct per role, since
-/// [`unique_id`] is injective in the position it is given. The position is offset by
-/// [`SERVICE_PROVISIONED_ROLE_ID_BASE`], past every value
-/// [`ComAmazonawsIamAwsidentitymanagementv20100508State::role_id_seq`] can reach, so a
-/// provisioned role's id can never collide with one minted for a created role.
-fn service_provisioned_role_id(row: usize) -> String {
-    unique_id(ROLE_ID_PREFIX, SERVICE_PROVISIONED_ROLE_ID_BASE + row as u64)
-}
-
-/// Where the id positions of the service-provisioned roles start: the top half of the
-/// `u64` range.
-///
-/// [`ComAmazonawsIamAwsidentitymanagementv20100508State::role_id_seq`] starts at zero
-/// and is bumped once per created role, so it cannot reach this base, and the
-/// catalog's length cannot carry a row past the range — which is what makes the two
-/// id spaces disjoint by construction.
-const SERVICE_PROVISIONED_ROLE_ID_BASE: u64 = 1 << 63;
 
 /// The marker scope of the attachment set of the role keyed by `role_key`.
 pub fn role_attached_policies_marker_scope(role_key: &str) -> String {

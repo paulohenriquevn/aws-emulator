@@ -236,8 +236,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         use crate::scaffolded::Scaffolded;
         use crate::state::{
             availability_zones_in_region, request_region, require_service_state,
-            system_time_to_date_time, tag_list, unmanaged_operator, unresolvable_snapshot_id,
-            validate_tag_size,
+            system_time_to_date_time, tag_list, unmanaged_operator, validate_tag_size,
             volume_iops_range, volume_limit_exceeded, volume_payload_bytes, volume_size_range,
             VolumeRecord, VolumeView, DEFAULT_GP3_IOPS,
             DEFAULT_GP3_THROUGHPUT, DEFAULT_VOLUME_TYPE, GP3_THROUGHPUT_RANGE,
@@ -296,19 +295,26 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         };
 
-        // "You must specify either a snapshot ID or a volume size"
-        // (`CreateVolumeRequest$Size`). This emulator stores no snapshots — every EBS
-        // snapshot operation is still a stub — so an id a caller names here can only be
-        // one no snapshot of the account has, which is the answer EC2 gives for it; an id
-        // that is not shaped like a snapshot id is answered as malformed first.
-        if let Some(snapshot_id) = input.snapshot_id.as_deref() {
-            return Err(unresolvable_snapshot_id(snapshot_id));
-        }
-        let Some(size) = input.size else {
+        // fork: "You must specify either a snapshot ID or a volume size. If you specify a
+        // snapshot, the default is the snapshot size, and you can specify a volume size that
+        // is equal to or larger than the snapshot size" (`CreateVolumeRequest$Size`).
+        let source = input
+            .snapshot_id
+            .as_deref()
+            .map(|snapshot_id| source_snapshot(&*self.engine, snapshot_id))
+            .transpose()?;
+        let snapshot_size = source.as_ref().and_then(|snapshot| snapshot.volume_size);
+        let Some(size) = input.size.or(snapshot_size) else {
             return Err(Scaffolded::missing_parameter(
                 "Either size or snapshotId must be specified",
             ));
         };
+        if let Some(snapshot_size) = snapshot_size.filter(|snapshot_size| size < *snapshot_size) {
+            return Err(Scaffolded::invalid_parameter_value(format!(
+                "Invalid value '{size}' for size. \
+                 The volume must be at least as large as its snapshot, {snapshot_size} GiB"
+            )));
+        }
         if size < size_min || size > size_max {
             return Err(Scaffolded::invalid_parameter_value(format!(
                 "Invalid value '{size}' for size. \
@@ -442,6 +448,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             )));
         }
 
+        // fork: "Volumes that are created from encrypted snapshots are automatically
+        // encrypted" (`CreateVolume`), under the snapshot's key when the request names none.
+        let from_encrypted_snapshot = source
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.encrypted == Some(true));
+        let kms_key_id = input.kms_key_id.clone().or_else(|| {
+            source
+                .as_ref()
+                .filter(|_| from_encrypted_snapshot)
+                .and_then(|snapshot| snapshot.kms_key_id.clone())
+        });
+
         // The caller-chosen bytes this create would retain for the process's lifetime:
         // the tags, the KMS key identifier and the client token the token map keeps,
         // counted by the ONE definition of that charge. A COUNT ceiling admits gigabytes
@@ -449,7 +467,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // so both are asked below.
         let payload_bytes = volume_payload_bytes(
             &tag_list(&tags),
-            input.kms_key_id.as_deref(),
+            kms_key_id.as_deref(),
             input.client_token.as_deref(),
         );
 
@@ -465,8 +483,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // individual volumes — so the setting raises the state a request leaves unset or
         // sets to false, and never lowers it. Read under the SAME guard the write below
         // takes, so no enable or disable can land between the read and the write.
-        let encrypted =
-            input.encrypted.unwrap_or(false) || store.ebs_encryption_by_default(&region);
+        let encrypted = input.encrypted.unwrap_or(false)
+            || from_encrypted_snapshot
+            || store.ebs_encryption_by_default(&region);
 
         // Idempotency: "Unique, case-sensitive identifier that you provide to ensure the
         // idempotency of the request" (`CreateVolumeRequest$ClientToken`) — one token
@@ -498,7 +517,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 throughput,
                 multi_attach_enabled: Some(multi_attach_enabled),
                 encrypted: Some(encrypted),
-                kms_key_id: input.kms_key_id.clone(),
+                kms_key_id: kms_key_id.clone(),
+                snapshot_id: Some(input.snapshot_id.clone().unwrap_or_default()),
                 tags: tags
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone()))
@@ -564,22 +584,18 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 throughput,
                 multi_attach_enabled: Some(multi_attach_enabled),
                 encrypted: Some(encrypted),
-                kms_key_id: input.kms_key_id.clone(),
+                kms_key_id,
                 tags: Some(tag_list(&tags)),
                 // A fresh volume is attached to nothing; `AttachVolume` is the operation
                 // that would add an attachment, and it is still a stub.
                 attachments: Some(Vec::new()),
-                // The volume was created empty, not from a snapshot (a request naming
-                // one is refused above), and not as a copy of another volume. "The
-                // snapshot from which the volume was created, if applicable"
-                // (`Volume$SnapshotId`): not applicable here, which a describe of the
-                // volume reports as the member carrying no snapshot rather than as the
-                // member being absent.
-                snapshot_id: Some(String::new()),
+                // fork: "The snapshot from which the volume was created, if applicable"
+                // (`Volume$SnapshotId`). A volume created empty reports the member with no
+                // snapshot rather than leaving it out.
+                snapshot_id: Some(input.snapshot_id.clone().unwrap_or_default()),
                 source_volume_id: None,
                 // "Indicates whether the volume was created using fast snapshot
-                // restore" (`Volume$FastRestored`): there is no snapshot to restore
-                // from, so it was not.
+                // restore" (`Volume$FastRestored`): no restore of this emulator is one.
                 fast_restored: Some(false),
                 // "Reserved for future use" (`Volume$SseType`), and not returned by
                 // CreateVolume at all.
@@ -592,8 +608,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                 // has none of.
                 outpost_arn: None,
                 // "If no volume initialization rate was specified, the value is null"
-                // (`Volume$VolumeInitializationRate`). The member is only supported for
-                // a volume created from a snapshot, which this is not.
+                // (`Volume$VolumeInitializationRate`). A requested rate is not kept.
                 volume_initialization_rate: None,
                 // Derived from `available_at` on every read.
                 state: None,
@@ -627,6 +642,34 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
     }
 }
 
+/// fork: the completed snapshot `snapshot_id` names, whichever API created it.
+///
+/// One that is still `pending` has no whole copy of its volume's data yet, so EC2 refuses to
+/// restore it.
+fn source_snapshot<Eng: ::std::marker::Send + ::std::marker::Sync + 'static>(
+    engine: &Eng,
+    snapshot_id: &str,
+) -> Result<crate::state::SnapshotView, CreateVolumeError> {
+    let stored = crate::state::require_service_state(engine)?
+        .lock()
+        .snapshots
+        .get(snapshot_id)
+        .map(|record| record.view_at(::std::time::Instant::now()));
+    let snapshot = stored
+        .or_else(|| {
+            let now = ::std::time::SystemTime::now();
+            crate::state::direct_api_snapshot(engine, snapshot_id, now)
+        })
+        .ok_or_else(|| crate::state::unresolvable_snapshot_id(snapshot_id))?;
+    match snapshot.state.as_deref() {
+        Some(crate::state::SNAPSHOT_STATE_COMPLETED) => Ok(snapshot),
+        state => Err(crate::state::incorrect_state(format!(
+            "Snapshot is in invalid state - {}",
+            state.unwrap_or_default()
+        ))),
+    }
+}
+
 /// The members of a stored volume that a `CreateVolume` REQUEST decides.
 ///
 /// What two calls carrying one `ClientToken` must agree on for the token to name one
@@ -650,6 +693,7 @@ struct RequestedVolume {
     multi_attach_enabled: Option<bool>,
     encrypted: Option<bool>,
     kms_key_id: Option<String>,
+    snapshot_id: Option<String>,
     /// The volume's tags as a SET — sorted key/value pairs — because the order a request
     /// names its tags in is not a difference between two requests.
     tags: Vec<(String, String)>,
@@ -679,6 +723,7 @@ impl RequestedVolume {
             multi_attach_enabled: view.multi_attach_enabled,
             encrypted: view.encrypted,
             kms_key_id: view.kms_key_id.clone(),
+            snapshot_id: view.snapshot_id.clone(),
             tags,
         }
     }
