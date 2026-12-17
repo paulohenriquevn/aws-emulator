@@ -335,8 +335,12 @@ same host with `E2E_PORT` and `E2E_WEBHOOK_PORT` set to free ports.
 
 Limits:
 
-- Kubernetes 1.31 to 1.35, the versions kind v0.31.0 has node images for. A cluster of
-  another version stays `CREATING` and the provisioner logs the versions it supports.
+- Kubernetes 1.31 to 1.37. The provisioner is built with kind v0.33.0 and runs its node images
+  for 1.34 to 1.37; 1.33 runs the image kind v0.32.0 published and 1.31 and 1.32 those of kind
+  v0.31.0, since kind v0.33.0 publishes none older. `e2e.sh` runs 1.37. A cluster of another
+  version stays `CREATING` and the provisioner logs the versions it supports.
+- `UpdateClusterVersion` does not rebuild the kind cluster: the Kubernetes that runs stays the
+  version the cluster was created with.
 - A cluster name must be a valid kind cluster name: lowercase letters, digits, `-` and `.`.
 - Nodes join with a kubeadm bootstrap token, not as the node role's access entry, and the
   control plane is a Node of the cluster too, tainted `NoSchedule`.
@@ -366,18 +370,25 @@ name, with `monitoring` read as `cloudwatch`, and S3 operations mapped to the ac
 is a 403 in the service's protocol: `UnauthorizedOperation` for EC2, `AccessDeniedException` for
 the JSON protocols and `AccessDenied` for the others.
 
-For ECR the gate names the resource a call addresses: the repository its body names
-(`repositoryName`, with `registryId` as the account), the `resourceArn` of a tagging call, and
-`*` for `GetAuthorizationToken`. A statement then counts only where its `Resource` or
-`NotResource` covers that ARN, as on AWS, so a role allowed `ecr:CreateRepository` on
-`repository/acme-tenants/*` is refused `other/web`. Condition keys are not known: an `Allow`
-counts whatever its `Condition` says, and a `Deny` with a `Condition` is not applied.
+For ECR, S3, KMS, EKS, RDS, ElastiCache, CloudWatch Logs and EC2 the gate names the resources a
+call addresses. The resource types of each action and their ARN formats come from the Service
+Authorization Reference JSON (`servicereference.us-east-1.amazonaws.com`), pinned in
+`iam-gate/service-reference/` with the date it was read; `refresh.py` there rebuilds it. The
+placeholders of each format are filled from the request: the members of a JSON or query body,
+the labels of an EKS path, the bucket and key of an S3 request (path or virtual host), the
+credential's Region and the caller's account. A KMS key named by an alias is decided on the key's
+ARN. An action that names no resource type is decided against `*`. Every resource the request
+names must then be allowed: a statement counts only where its `Resource` or `NotResource` covers
+the ARN, as on AWS, so a role allowed `s3:GetObject` on `acme-*/*` is refused `other-b/key`.
+Condition keys are not known: an `Allow` counts whatever its `Condition` says, and a `Deny` with a
+`Condition` is not applied.
 
-Every other call is decided at the action level, because the gate does not yet name its resource
-(#48). An `Allow` counts for every action it names, whatever its `Resource` and `Condition`. A
-`Deny` counts only on `"Resource": "*"` without a condition. A role missing an action is refused,
-and a role whose grant is scoped by ARN or tag (as the AWS Load Balancer Controller's policy is) is
-not refused by mistake. A scoped `Deny` is not applied at all.
+Where the gate cannot name every resource of the action (a resource type it has not mapped, such
+as an EKS node group, whose ARN carries an id no request holds, or most of EC2's `RunInstances`),
+the call is decided at the action level, and the gate logs why at debug level. Then an `Allow`
+counts for every action it names, whatever its `Resource` and `Condition`, and a `Deny` counts only
+on `"Resource": "*"` without a condition. Services outside the list above are decided at the
+action level too.
 
 Not asked about: the account's own credential (the emulator's administrator, which stands for the
 account's root credentials and, like them, is not restricted by IAM policies), an unsigned
@@ -396,7 +407,21 @@ the managed secret) and `DBName`. As on RDS, the master user is no superuser: it
 `rds_replication`, `pg_monitor` and `pg_signal_backend`), and owns its first database, so a
 statement only a superuser may run, such as `ALTER ROLE ... NOSUPERUSER`, fails as it does on
 RDS. The cluster's superuser is `rdsadmin`, with no password: the emulator reaches it through the
-container's local socket only. `EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
+container's local socket only.
+
+Extensions follow RDS as well. Only the extensions RDS supports for the major version are
+available (the list is pinned from the RDS for PostgreSQL Release Notes, with its date, in
+`postgres_extensions/supported.txt` of the RDS crate), so `file_fdw` is not, and
+`pg_stat_statements` is preloaded as in RDS's default parameter group. A member of
+`rds_superuser` creates any of them, including those PostgreSQL leaves to a superuser such as
+`pg_stat_statements`; another role creates only the trusted ones. `rds.allowed_extensions`, read
+from the instance's DB parameter group at start and written to the server on every change applied
+immediately, limits the extensions every role may create, with RDS's error. The supported
+extensions the `postgres` image does not ship, such as `vector` and `postgis`, are not available.
+Two traces of the mechanism stay visible where RDS shows none: the `trusted` column of
+`pg_available_extension_versions` reads true for the extensions only `rds_superuser` may create,
+and every database holds a schema `rdsadmin` with an event trigger's functions.
+`EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
 repository, for a mirror. The emulator needs `docker` on its `PATH` and access to the Docker
 daemon. `fork/acceptance/run.sh` turns the backend on.
 
