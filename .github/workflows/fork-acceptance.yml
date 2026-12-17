@@ -592,8 +592,9 @@ jobs:
         run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/bin/eks-provisioner" .
 
       - name: Install kind
+        # The release the provisioner is built with (fork/eks-provisioner/go.mod).
         run: |
-          curl -sSfLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
+          curl -sSfLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           chmod +x kind
           sudo mv kind /usr/local/bin/kind
 
