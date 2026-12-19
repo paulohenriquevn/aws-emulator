@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-19
+
 ### Changed
 - A release publishes the exact files its acceptance run tested. A version tag no longer reuses an earlier run: the `emulator` job builds the stamped binary once, `kubernetes`, `eks-provisioner` and `fixtures` run that file and record its sha256, and the `release` job compiles nothing, takes both binaries from the same run and refuses to publish when a file's sha256 differs from what was built or what any job ran. A release therefore waits for a full acceptance run, which takes about an hour (#64)
 - Every build uses Rust 1.100.1, pinned in `rust-toolchain.toml`, in place of whatever `stable` was on the day of the run (#64)
@@ -149,7 +151,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.1...v0.4.2
