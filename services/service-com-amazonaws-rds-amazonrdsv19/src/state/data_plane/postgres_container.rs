@@ -21,16 +21,17 @@
 //! are available ([`supported_extensions`], pinned in `postgres_extensions/supported.txt`
 //! from the Amazon RDS for PostgreSQL Release Notes): the control files of every other
 //! extension the image ships are removed. A supported extension PostgreSQL leaves to a
-//! superuser is marked trusted, so a non-superuser can run its `CREATE EXTENSION`, and an
-//! event trigger in every database (templates included, so a new database carries it)
-//! refuses it unless its creator is a member of `rds_superuser`. The same trigger refuses an
-//! extension `rds.allowed_extensions` does not list, for every role; the parameter's value
-//! comes from the instance's DB parameter group and is written to the server's
-//! configuration, at start and on every change applied immediately
-//! ([`PostgresContainer::set_allowed_extensions`]). Two traces of this stay visible where
-//! RDS shows none: the `trusted` column of `pg_available_extension_versions` reads true for
-//! those extensions, and each database holds a schema `rdsadmin` with the trigger's
-//! functions.
+//! superuser is marked trusted, so a non-superuser can run its `CREATE EXTENSION`, and a
+//! check at the top of the extension's install script refuses it unless its creator is a
+//! member of `rds_superuser`. The same check refuses an extension `rds.allowed_extensions`
+//! does not list, for every role; the parameter's value comes from the instance's DB
+//! parameter group and is written to the server's configuration, at start and on every
+//! change applied immediately ([`PostgresContainer::set_allowed_extensions`]). The check
+//! lives in the image's extension files and in no database, so a database holds only what
+//! its users created and the master user dumps it with `pg_dump`, as on RDS. Two traces of
+//! this stay visible where RDS shows none: the `trusted` column of
+//! `pg_available_extension_versions` reads true for those extensions, and a refusal carries
+//! the context line of the check's `DO` block.
 //!
 //! The container listens on a loopback port only; what the
 //! instance publishes as its `Endpoint` is still a listener of this emulator, and every
@@ -401,93 +402,78 @@ grep -qx "include_if_exists = 'rds.conf'" "$PGDATA/postgresql.conf" || printf "\
 
 /// Run as root in the container with the supported extensions as its arguments: removes the
 /// control file of every extension the image ships that is not one of them, marks trusted
-/// each supported one that is not, and prints the names it marked, one per line.
+/// each supported one that is not, and puts the check of the module docs at the top of every
+/// install script (`<extension>--<version>.sql`) of a supported extension. `CREATE
+/// EXTENSION` always runs one install script, update scripts after it when needed, and runs
+/// it after the extension's `pg_extension` row exists, so the check reads the role that
+/// issued the command from that row. The check refuses an extension `rds.allowed_extensions`
+/// (read from the configuration files, so a session cannot set it for itself) does not
+/// list, and one that was marked trusted here when its creator is no member of
+/// `rds_superuser`.
 const RESTRICT_EXTENSIONS: &str = r#"set -eu
 if command -v pg_config >/dev/null 2>&1; then share="$(pg_config --sharedir)"; else share="/usr/share/postgresql/$PG_MAJOR"; fi
 dir="$share/extension"
 [ -d "$dir" ] || { echo "no extension directory at $dir" >&2; exit 1; }
+# $1: the extension; $2: true when only a member of rds_superuser may create it.
+check() {
+  cat <<SQL
+DO \$rds_extension_check\$
+DECLARE
+  creator oid;
+  allowed text;
+BEGIN
+  SELECT e.extowner INTO creator FROM pg_catalog.pg_extension e WHERE e.extname = '$1';
+  SELECT f.setting INTO allowed FROM pg_catalog.pg_file_settings f
+    WHERE f.name = 'rds.allowed_extensions' AND f.error IS NULL
+    ORDER BY f.seqno DESC LIMIT 1;
+  allowed := pg_catalog.replace(coalesce(allowed, '*'), ' ', '');
+  IF allowed <> '*' AND NOT '$1' = ANY (pg_catalog.string_to_array(allowed, ',')) THEN
+    RAISE EXCEPTION 'permission denied to create extension "$1"'
+      USING ERRCODE = 'insufficient_privilege',
+            HINT = 'This extension is not specified in "rds.allowed_extensions".';
+  END IF;
+  IF $2 AND NOT coalesce(pg_catalog.pg_has_role(creator, 'rds_superuser', 'MEMBER'), false) THEN
+    RAISE EXCEPTION 'permission denied to create extension "$1"'
+      USING ERRCODE = 'insufficient_privilege',
+            HINT = 'Must be superuser to create this extension.';
+  END IF;
+END
+\$rds_extension_check\$;
+SQL
+}
 for control in "$dir"/*.control; do
   extension="$(basename "$control" .control)"
   case " $* " in
     *" $extension "*) ;;
     *) rm -f "$control"; continue ;;
   esac
+  case "$extension" in
+    *[!A-Za-z0-9_-]*) echo "unexpected extension name $extension" >&2; exit 1 ;;
+  esac
+  superuser_only=false
   if ! grep -Eq "^[[:space:]]*trusted[[:space:]]*=[[:space:]]*'?(true|on|yes|1)'?[[:space:]]*$" "$control"; then
     printf '\ntrusted = true\n' >> "$control"
-    echo "$extension"
+    superuser_only=true
   fi
+  for script in "$dir/$extension"--*.sql; do
+    [ -e "$script" ] || continue
+    case "${script#"$dir/$extension--"}" in
+      *--*) continue ;;
+    esac
+    check "$extension" "$superuser_only" | cat - "$script" > "$script.checked"
+    mv "$script.checked" "$script"
+  done
 done
 "#;
 
-/// The objects every database holds so `CREATE EXTENSION` follows RDS (see the module
-/// docs), created by [`ADMIN_USER`] with the extensions only `rds_superuser` may create set
-/// as the psql variable `superuser_extensions`, separated by spaces.
-const EXTENSION_TRIGGERS_SQL: &str = r#"\set ON_ERROR_STOP 1
-BEGIN;
-CREATE SCHEMA rdsadmin AUTHORIZATION rdsadmin;
-REVOKE ALL ON SCHEMA rdsadmin FROM PUBLIC;
-CREATE TABLE rdsadmin.superuser_extensions (extname name PRIMARY KEY);
-INSERT INTO rdsadmin.superuser_extensions
-  SELECT DISTINCT listed FROM unnest(pg_catalog.string_to_array(:'superuser_extensions', ' ')) AS listed
-  WHERE listed <> '';
-CREATE FUNCTION rdsadmin.note_extensions_before_create() RETURNS event_trigger
-LANGUAGE plpgsql AS $fn$
-BEGIN
-  PERFORM pg_catalog.set_config(
-    'rdsadmin.extensions_before_create',
-    coalesce((SELECT pg_catalog.string_agg(e.oid::text, ',') FROM pg_catalog.pg_extension e), ''),
-    true);
-END
-$fn$;
-CREATE FUNCTION rdsadmin.check_created_extensions() RETURNS event_trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
-DECLARE
-  noted text := pg_catalog.current_setting('rdsadmin.extensions_before_create', true);
-  existing oid[];
-  allowed text;
-  created record;
-BEGIN
-  IF noted IS NULL THEN
-    RETURN;
-  END IF;
-  existing := pg_catalog.string_to_array(noted, ',')::oid[];
-  SELECT f.setting INTO allowed FROM pg_catalog.pg_file_settings f
-    WHERE f.name = 'rds.allowed_extensions' AND f.error IS NULL
-    ORDER BY f.seqno DESC LIMIT 1;
-  allowed := pg_catalog.replace(coalesce(allowed, '*'), ' ', '');
-  FOR created IN
-    SELECT e.extname, e.extowner FROM pg_catalog.pg_extension e
-    WHERE NOT e.oid = ANY (existing) ORDER BY e.oid
-  LOOP
-    IF allowed <> '*' AND NOT created.extname::text = ANY (pg_catalog.string_to_array(allowed, ',')) THEN
-      RAISE EXCEPTION 'permission denied to create extension "%"', created.extname
-        USING ERRCODE = 'insufficient_privilege',
-              HINT = 'This extension is not specified in "rds.allowed_extensions".';
-    END IF;
-    IF EXISTS (SELECT 1 FROM rdsadmin.superuser_extensions s WHERE s.extname = created.extname)
-       AND NOT pg_catalog.pg_has_role(created.extowner, 'rds_superuser', 'MEMBER') THEN
-      RAISE EXCEPTION 'permission denied to create extension "%"', created.extname
-        USING ERRCODE = 'insufficient_privilege',
-              HINT = 'Must be superuser to create this extension.';
-    END IF;
-  END LOOP;
-END
-$fn$;
-CREATE EVENT TRIGGER rds_note_extensions_before_create ON ddl_command_start
-  WHEN TAG IN ('CREATE EXTENSION') EXECUTE FUNCTION rdsadmin.note_extensions_before_create();
-CREATE EVENT TRIGGER rds_check_created_extensions ON ddl_command_end
-  WHEN TAG IN ('CREATE EXTENSION') EXECUTE FUNCTION rdsadmin.check_created_extensions();
-COMMIT;
-"#;
-
 /// Make the extensions of the container `name` the ones RDS offers (see the module docs):
-/// `supported` are the ones RDS supports for its version, `allowed` the value of
-/// [`ALLOWED_EXTENSIONS_PARAMETER`], and `database` the instance's first database.
-async fn restrict_extensions(name: &str, supported: &[&str], allowed: &str, database: &str) -> Result<(), String> {
+/// `supported` are the ones RDS supports for its version, and `allowed` the value of
+/// [`ALLOWED_EXTENSIONS_PARAMETER`]. Nothing is created in any database.
+async fn restrict_extensions(name: &str, supported: &[&str], allowed: &str) -> Result<(), String> {
     let output = Command::new("docker")
         .args(["exec", "-u", "root", name, "sh", "-c", RESTRICT_EXTENSIONS, "sh"])
         .args(supported)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
         .await
@@ -499,63 +485,10 @@ async fn restrict_extensions(name: &str, supported: &[&str], allowed: &str, data
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let superuser_extensions = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
     let (container, value) = (name.to_string(), allowed.to_string());
     tokio::task::spawn_blocking(move || write_allowed_extensions(&container, &value))
         .await
-        .map_err(|error| format!("the parameter task failed: {error}"))??;
-    // template0 takes no connection, so it is opened for the time its objects are created:
-    // a database created from it carries the triggers as one created from template1 does.
-    run_admin_sql(name, "postgres", "ALTER DATABASE template0 ALLOW_CONNECTIONS true;\n").await?;
-    let mut databases = vec!["template0", "template1", "postgres"];
-    if !databases.contains(&database) {
-        databases.push(database);
-    }
-    for target in databases {
-        let script = format!(
-            "\\set superuser_extensions {}\n{EXTENSION_TRIGGERS_SQL}",
-            psql_literal(&superuser_extensions)
-        );
-        run_admin_sql(name, target, &script).await?;
-    }
-    // A template database is kept frozen, so a database copied from it starts with no
-    // transaction ids to freeze.
-    run_admin_sql(name, "template0", "VACUUM FREEZE;\n").await?;
-    run_admin_sql(name, "postgres", "ALTER DATABASE template0 ALLOW_CONNECTIONS false;\n").await
-}
-
-/// Run `script` with `psql` as [`ADMIN_USER`] on `database` of the container `name`, over
-/// its local socket, stopping at the first error.
-async fn run_admin_sql(name: &str, database: &str, script: &str) -> Result<(), String> {
-    let mut child = Command::new("docker")
-        .args(["exec", "-i", name, "psql", "-q", "-X", "-v", "ON_ERROR_STOP=1", "-U", ADMIN_USER, "-d", database])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("docker exec could not be started: {error}"))?;
-    let mut stdin = child.stdin.take().ok_or("docker exec has no standard input")?;
-    stdin
-        .write_all(script.as_bytes())
-        .await
-        .map_err(|error| format!("writing to psql: {error}"))?;
-    drop(stdin);
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|error| format!("waiting for psql: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "psql on {database} in {name} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+        .map_err(|error| format!("the parameter task failed: {error}"))?
 }
 
 fn log_password_outcome(name: &str, outcome: Result<(), String>) {
@@ -794,7 +727,7 @@ async fn run_container(
             .map_err(|error| format!("docker exec pg_isready could not be started: {error}"))?;
         if probe.success() {
             create_master_roles(&spec.name, &spec.master_username, &spec.master_password, &database).await?;
-            restrict_extensions(&spec.name, &supported, &spec.allowed_extensions, &database).await?;
+            restrict_extensions(&spec.name, &supported, &spec.allowed_extensions).await?;
             tracing::info!(container = %spec.name, image = %spec.image, %address, "the PostgreSQL container accepts connections");
             return Ok(address);
         }
