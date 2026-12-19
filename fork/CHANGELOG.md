@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+- `--version` of a released emulator prints its release: the version from the tag, the date of its section in this changelog and the tagged commit. A release published the binary the acceptance run built before the tag existed, so v0.5.1 printed `Version: 0.1.0-dev`, `Release date: unreleased` and `Commit: unknown`. The `release` job now builds the emulator from the tag with those values stamped in and refuses to publish a binary whose `--version` is not the tag's; a pre-release from `fork-preview.yml` is stamped the same way, dated the day it is built (#62)
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed
