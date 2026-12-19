@@ -7,8 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Changed
+- A release publishes the exact files its acceptance run tested. A version tag no longer reuses an earlier run: the `emulator` job builds the stamped binary once, `kubernetes`, `eks-provisioner` and `fixtures` run that file and record its sha256, and the `release` job compiles nothing, takes both binaries from the same run and refuses to publish when a file's sha256 differs from what was built or what any job ran. A release therefore waits for a full acceptance run, which takes about an hour (#64)
+- Every build uses Rust 1.100.1, pinned in `rust-toolchain.toml`, in place of whatever `stable` was on the day of the run (#64)
+
 ### Fixed
-- `--version` of a released emulator prints its release: the version from the tag, the date of its section in this changelog and the tagged commit. A release published the binary the acceptance run built before the tag existed, so v0.5.1 printed `Version: 0.1.0-dev`, `Release date: unreleased` and `Commit: unknown`. The `release` job now builds the emulator from the tag with those values stamped in and refuses to publish a binary whose `--version` is not the tag's; a pre-release from `fork-preview.yml` is stamped the same way, dated the day it is built (#62)
+- `--version` of a released emulator prints its release: the version from the tag, the date of its section in this changelog and the tagged commit. A release published the binary the acceptance run built before the tag existed, so v0.5.1 printed `Version: 0.1.0-dev`, `Release date: unreleased` and `Commit: unknown`. A version tag builds the emulator with those values stamped in, and the release refuses to publish a binary whose `--version` is not the tag's; a pre-release from `fork-preview.yml` is stamped the same way, dated the day it is built (#62)
 
 ## [0.5.1] - 2026-12-19
 
