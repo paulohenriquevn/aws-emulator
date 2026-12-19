@@ -418,9 +418,11 @@ available (the list is pinned from the RDS for PostgreSQL Release Notes, with it
 from the instance's DB parameter group at start and written to the server on every change applied
 immediately, limits the extensions every role may create, with RDS's error. The supported
 extensions the `postgres` image does not ship, such as `vector` and `postgis`, are not available.
-Two traces of the mechanism stay visible where RDS shows none: the `trusted` column of
+The rules are checked by the extensions' install scripts in the container, so no database holds
+anything of the emulator's own and the master user dumps any database it can read with `pg_dump`,
+as on RDS. Two traces of the mechanism stay visible where RDS shows none: the `trusted` column of
 `pg_available_extension_versions` reads true for the extensions only `rds_superuser` may create,
-and every database holds a schema `rdsadmin` with an event trigger's functions.
+and a refused `CREATE EXTENSION` carries the context line of the check's `DO` block.
 `EMULATOR_RDS_POSTGRES_IMAGE` replaces the `postgres`
 repository, for a mirror. The emulator needs `docker` on its `PATH` and access to the Docker
 daemon. `fork/acceptance/run.sh` turns the backend on.
