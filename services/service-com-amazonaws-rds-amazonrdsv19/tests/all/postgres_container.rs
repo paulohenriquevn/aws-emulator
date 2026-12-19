@@ -144,20 +144,27 @@ struct Refusal {
     message: String,
 }
 
-/// [`login_once`], again while the server answers that it is starting up: the first case to
-/// run pulls the image, which can take longer than the endpoint waits for the container.
+/// [`login_once`] on the instance's first database, again while the server answers that it
+/// is starting up: the first case to run pulls the image, which can take longer than the
+/// endpoint waits for the container.
 async fn login(port: u16, tls: bool, user: &str, password: &str) -> Result<Client, Refusal> {
+    login_on(port, tls, user, password, DATABASE).await
+}
+
+/// [`login`] on `database`.
+async fn login_on(port: u16, tls: bool, user: &str, password: &str, database: &str) -> Result<Client, Refusal> {
     for _ in 0..60 {
-        match login_once(port, tls, user, password).await {
+        match login_once(port, tls, user, password, database).await {
             Err(refusal) if refusal.code == "57P03" => tokio::time::sleep(Duration::from_secs(5)).await,
             outcome => return outcome,
         }
     }
-    login_once(port, tls, user, password).await
+    login_once(port, tls, user, password, database).await
 }
 
-/// Log in on `127.0.0.1:port`, over TLS when `tls`, and answer the open session.
-async fn login_once(port: u16, tls: bool, user: &str, password: &str) -> Result<Client, Refusal> {
+/// Log in to `database` on `127.0.0.1:port`, over TLS when `tls`, and answer the open
+/// session.
+async fn login_once(port: u16, tls: bool, user: &str, password: &str, database: &str) -> Result<Client, Refusal> {
     let mut conn: Client = Box::new(TcpStream::connect(("127.0.0.1", port)).await.expect("the endpoint accepts a connection"));
     if tls {
         let mut request = Vec::new();
@@ -171,7 +178,7 @@ async fn login_once(port: u16, tls: bool, user: &str, password: &str) -> Result<
     }
     let mut body = Vec::new();
     body.extend_from_slice(&196_608i32.to_be_bytes());
-    for (key, value) in [("user", user), ("database", DATABASE)] {
+    for (key, value) in [("user", user), ("database", database)] {
         put_cstring(&mut body, key);
         put_cstring(&mut body, value);
     }
@@ -554,6 +561,95 @@ async fn rds_allowed_extensions_limits_what_the_master_user_creates() {
     assert_eq!(refused.code, "42501", "got {refused:?}");
     assert_eq!(refused.message, "permission denied to create extension \"pg_trgm\"");
     assert!(after_change.is_ok(), "'*' allows every supported extension again: {after_change:?}");
+}
+
+/// `pg_dump` of a database, run as the master user against the instance's endpoint by the
+/// `pg_dump` of the instance's own image, from the host's network. Answers the exit status,
+/// the dump in plain SQL and what `pg_dump` wrote to its standard error.
+fn pg_dump_as_master(port: u16, database: &str) -> (std::process::ExitStatus, String, String) {
+    let repository = std::env::var(postgres_container::IMAGE_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| postgres_container::DEFAULT_IMAGE_REPOSITORY.to_string());
+    let image = postgres_container::image_for(&repository, Some("16"));
+    let connection = format!("host=127.0.0.1 port={port} user={MASTER_USER} dbname={database} sslmode=require");
+    let output = std::process::Command::new("docker")
+        .args(["run", "--rm", "--network", "host", "-e", "PGPASSWORD", &image])
+        .args(["pg_dump", "--no-owner", "--no-acl", "-d", &connection])
+        .env("PGPASSWORD", MASTER_PASSWORD)
+        .output()
+        .expect("docker run pg_dump runs");
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+/// On RDS the master user dumps a database it created with `pg_dump`: nothing RDS keeps for
+/// itself lives in that database ("Importing a PostgreSQL database from an Amazon EC2
+/// instance", Amazon RDS User Guide, runs `pg_dump` as the master user). The dump holds the
+/// customer's objects alone, so it restores on a plain PostgreSQL server, and the master
+/// user is still no superuser.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn the_master_user_dumps_a_database_it_created() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-dump", "16").await;
+    let mut master = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    query(&mut master, "CREATE DATABASE tenant_data").await.expect("the master user creates a database");
+    let mut tenant = login_on(port, true, MASTER_USER, MASTER_PASSWORD, "tenant_data")
+        .await
+        .expect("the master user logs in to tenant_data");
+    query(&mut tenant, "CREATE TABLE orders (id integer PRIMARY KEY, item text)").await.expect("a table is created");
+    query(&mut tenant, "INSERT INTO orders VALUES (1, 'first-order')").await.expect("a row is written");
+
+    let (status, dump, stderr) = pg_dump_as_master(port, "tenant_data");
+    let superuser = query(&mut tenant, "SELECT rolsuper::text FROM pg_roles WHERE rolname = current_user").await;
+    let alter_system = query(&mut tenant, "ALTER SYSTEM SET work_mem = '8MB'").await;
+
+    assert!(status.success(), "pg_dump as the master user must exit 0, got {status}: {stderr}");
+    assert!(dump.contains("CREATE TABLE public.orders"), "the dump holds the table: {dump}");
+    assert!(dump.contains("first-order"), "the dump holds the row: {dump}");
+    assert!(!dump.contains("rdsadmin"), "nothing of the emulator's own is dumped: {dump}");
+    assert!(!dump.contains("EVENT TRIGGER"), "no event trigger is dumped: {dump}");
+    assert_eq!(superuser.expect("pg_roles answers"), vec!["false".to_string()]);
+    let refused = alter_system.expect_err("ALTER SYSTEM needs a superuser");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+}
+
+/// A database the master user creates follows the extension rules of the instance as its
+/// first database does: a role outside `rds_superuser` creates a trusted extension there and
+/// is refused one PostgreSQL leaves to a superuser.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker; run with --ignored"]
+#[allow(clippy::await_holding_lock)]
+async fn a_database_the_master_user_creates_keeps_the_extension_rules() {
+    let _serial = container_backend();
+    let router = emulator();
+    let (port, _) = available_instance(&router, "pg-new-database-extensions", "16").await;
+    let mut master = login(port, true, MASTER_USER, MASTER_PASSWORD).await.expect("the master user logs in over TLS");
+    query(&mut master, "CREATE DATABASE tenant_data").await.expect("the master user creates a database");
+    query(&mut master, "CREATE ROLE reporter LOGIN PASSWORD 'reporter-Secret-42'").await.expect("a role is created");
+    query(&mut master, "GRANT CREATE ON DATABASE tenant_data TO reporter").await.expect("CREATE is granted");
+
+    let mut session = login_on(port, true, "reporter", "reporter-Secret-42", "tenant_data")
+        .await
+        .expect("the role logs in to tenant_data");
+    let trusted = query(&mut session, "CREATE EXTENSION pg_trgm").await;
+    let superuser_only = query(&mut session, "CREATE EXTENSION pg_stat_statements").await;
+    let mut tenant = login_on(port, true, MASTER_USER, MASTER_PASSWORD, "tenant_data")
+        .await
+        .expect("the master user logs in to tenant_data");
+    let by_master = query(&mut tenant, "CREATE EXTENSION pg_stat_statements").await;
+
+    assert!(trusted.is_ok(), "a trusted extension is created: {trusted:?}");
+    let refused = superuser_only.expect_err("pg_stat_statements needs rds_superuser");
+    assert_eq!(refused.code, "42501", "got {refused:?}");
+    assert_eq!(refused.message, "permission denied to create extension \"pg_stat_statements\"");
+    assert!(by_master.is_ok(), "the master user creates pg_stat_statements: {by_master:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
