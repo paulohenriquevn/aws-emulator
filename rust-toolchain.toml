@@ -1,0 +1,6 @@
+# The exact Rust release every build of this repository uses, in CI and locally: the
+# release a tag publishes is compiled by the same compiler its acceptance run used (#64).
+# Move it in a pull request of its own, so the acceptance run proves the new compiler.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
