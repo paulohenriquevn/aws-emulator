@@ -79,8 +79,14 @@ jobs:
           npm ci
           npm run build
 
+      # --version prints the pre-release, its build date and commit (#62).
+      - name: The pre-release version, date and commit to stamp
+        run: fork/ci/release-version.sh "$VERSION" "$GITHUB_SHA" | tee -a "$GITHUB_ENV"
+
       - name: Build the emulator
-        run: cargo build -p aws-emulator-fork-router
+        run: |
+          cargo build -p aws-emulator-fork-router
+          fork/ci/check-version.sh target/debug/aws-emulator-fork "$VERSION"
 
       - name: Build the provisioner
         working-directory: fork/eks-provisioner

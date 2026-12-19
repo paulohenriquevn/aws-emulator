@@ -58,11 +58,12 @@ jobs:
           # No step pushes: gh and crane authenticate with GH_TOKEN.
           persist-credentials: false
 
-      - name: Tests of the tested-run lookup
+      - name: Tests of the CI scripts
         run: |
           fork/ci/find-tested-run_test.sh
           fork/ci/tested-tree_test.sh
           fork/ci/mirror-image_test.sh
+          fork/ci/release-version_test.sh
 
       - name: Look up a run that tested this tree
         id: lookup
@@ -650,17 +651,24 @@ jobs:
 
   release:
     name: release
-    # Publishes, for a version tag, the emulator binary that passed every job, with its
-    # SHA-256, on the GitHub release of that tag. The binaries come from this run, or from the
-    # earlier run that tested the same tree. The notes are the version's section of
-    # fork/CHANGELOG.md.
+    # Publishes, for a version tag, the emulator and the provisioner of a tree that passed
+    # every job, with their SHA-256, on the GitHub release of that tag. The provisioner is the
+    # one this run or the earlier run that tested the same tree built. The emulator is built
+    # here, from the tag, with its version, release date and commit stamped in
+    # (fork/ci/release-version.sh): the tested binary was built before the tag existed, so it
+    # printed 0.1.0-dev, unreleased and unknown (#62). The tree is the tested one, but the
+    # binary is not byte for byte the tested artifact. fork/ci/check-version.sh refuses to
+    # publish a binary whose --version is not the tag's. The notes are the version's section
+    # of fork/CHANGELOG.md.
     needs: [tested-tree, acceptance, kubernetes, eks-provisioner]
     if: >-
       ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && (needs.tested-tree.outputs.run-id
       || (needs.acceptance.result == 'success' && needs.kubernetes.result == 'success'
       && needs.eks-provisioner.result == 'success')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Expected: 45 to 90 minutes. A tag run cannot restore the cache pull requests save, so
+    # the router's dependencies may build cold.
+    timeout-minutes: 180
     permissions:
       contents: write # creates the GitHub release and uploads its binaries
       actions: read # the binaries of an earlier run
@@ -670,13 +678,36 @@ jobs:
           # No step pushes: gh and crane authenticate with GH_TOKEN.
           persist-credentials: false
 
-      - name: Fetch the tested emulator binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: The release version, date and commit to stamp
+        env:
+          TAG: ${{ github.ref_name }}
+        run: fork/ci/release-version.sh "$TAG" "$GITHUB_SHA" | tee -a "$GITHUB_ENV"
+
+      - uses: ./.github/actions/prepare-rust
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 # zizmor: ignore[cache-poisoning] caches are written only by this workflow on PR and tag refs, which GitHub scopes apart
         with:
-          name: aws-emulator-fork-linux-x64
-          path: dist
-          run-id: ${{ needs.tested-tree.outputs.run-id || github.run_id }}
-          github-token: ${{ github.token }}
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fork/console/web/package-lock.json
+
+      # The router embeds the built console (fork/console/build.rs).
+      - name: Build the console
+        working-directory: fork/console/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build the emulator with the release stamped in
+        run: |
+          cargo build -p aws-emulator-fork-router
+          mkdir -p dist
+          cp target/debug/aws-emulator-fork dist/aws-emulator-fork
+
+      - name: The emulator says it is this release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: fork/ci/check-version.sh dist/aws-emulator-fork "$TAG"
 
       - name: Fetch the tested provisioner binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
