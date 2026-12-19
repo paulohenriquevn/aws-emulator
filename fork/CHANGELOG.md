@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-19
+
 ### Fixed
 - RDS for PostgreSQL with `EMULATOR_RDS_BACKEND=docker`: `pg_dump` as the master user works, as on RDS. Every database used to inherit a schema `rdsadmin` from `template1`, which the master user cannot read, so `pg_dump` of any database failed with `permission denied for schema rdsadmin`. The extension rules of #52 are now checked by the extensions' install scripts in the container, and no database holds anything of the emulator's own (#58)
 
@@ -140,7 +142,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.0...v0.4.1
