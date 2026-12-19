@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+- RDS for PostgreSQL with `EMULATOR_RDS_BACKEND=docker`: `pg_dump` as the master user works, as on RDS. Every database used to inherit a schema `rdsadmin` from `template1`, which the master user cannot read, so `pg_dump` of any database failed with `permission denied for schema rdsadmin`. The extension rules of #52 are now checked by the extensions' install scripts in the container, and no database holds anything of the emulator's own (#58)
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
