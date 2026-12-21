@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+- The Application Load Balancer logs a connection to a target that did not open within its 10 s connect timeout as a connect timeout, not as "the target sent nothing for the load balancer's idle timeout". Both still answer 504, as on AWS (#69)
+
 ## [0.5.2] - 2026-12-19
 
 ### Changed

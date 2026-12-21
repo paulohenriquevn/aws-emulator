@@ -119,7 +119,22 @@ pub(super) enum TargetAddress {
 #[derive(Debug)]
 enum Failure {
     Unreachable(String),
-    TimedOut,
+    /// fork: the connection to the target did not open within [`CONNECT_TIMEOUT`]. AWS answers
+    /// 504 for it as for an idle target, but the two have different causes: a target that
+    /// accepts no connection is down or overloaded, an idle one is slow to answer.
+    ConnectTimedOut,
+    /// The target sent nothing for the load balancer's idle timeout.
+    IdleTimedOut,
+}
+
+impl Failure {
+    /// The status the load balancer answers with.
+    fn status(&self) -> u16 {
+        match self {
+            Failure::Unreachable(_) => TARGET_UNREACHABLE_STATUS,
+            Failure::ConnectTimedOut | Failure::IdleTimedOut => TARGET_TIMEOUT_STATUS,
+        }
+    }
 }
 
 /// Pass `request` on to the target `proxied` names, and answer with what it answered.
@@ -175,7 +190,17 @@ pub(super) async fn served<Eng: Send + Sync + 'static>(
             }
             served
         }
-        Err(Failure::TimedOut) => {
+        Err(failure @ Failure::ConnectTimedOut) => {
+            tracing::warn!(
+                target_group = %proxied.target_group_arn,
+                %address,
+                port = proxied.port,
+                connect_timeout = ?CONNECT_TIMEOUT,
+                "the connection to the target did not open within the load balancer's connect timeout"
+            );
+            Served::status(failure.status())
+        }
+        Err(failure @ Failure::IdleTimedOut) => {
             tracing::warn!(
                 target_group = %proxied.target_group_arn,
                 %address,
@@ -183,7 +208,7 @@ pub(super) async fn served<Eng: Send + Sync + 'static>(
                 idle_timeout = ?proxied.idle_timeout,
                 "the target sent nothing for the load balancer's idle timeout"
             );
-            Served::status(TARGET_TIMEOUT_STATUS)
+            Served::status(failure.status())
         }
         Err(Failure::Unreachable(reason)) => {
             tracing::warn!(target_group = %proxied.target_group_arn, %address, port = proxied.port, %reason, "the target was not reached");
@@ -235,8 +260,8 @@ trait TargetStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TargetStream for T {}
 
 /// Open the connection to the target, running the TLS handshake for an HTTPS group.
-async fn connect(address: &str, port: u16, transport: Transport) -> Result<Box<dyn TargetStream>, Failure> {
-    let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
+async fn connect(address: &str, port: u16, transport: Transport, connect_timeout: Duration) -> Result<Box<dyn TargetStream>, Failure> {
+    let opened = tokio::time::timeout(connect_timeout, async {
         let tcp = tokio::net::TcpStream::connect((address, port))
             .await
             .map_err(|error| Failure::Unreachable(format!("connect: {error}")))?;
@@ -254,7 +279,7 @@ async fn connect(address: &str, port: u16, transport: Transport) -> Result<Box<d
         }
     })
     .await
-    .map_err(|_| Failure::TimedOut)??;
+    .map_err(|_| Failure::ConnectTimedOut)??;
     Ok(opened)
 }
 
@@ -325,7 +350,7 @@ async fn exchange(
     relayed: Option<&ResponseBodySlot>,
     switch: Option<&ProtocolSwitch>,
 ) -> Result<Served, Failure> {
-    let stream = connect(address, proxied.port, transport).await?;
+    let stream = connect(address, proxied.port, transport, CONNECT_TIMEOUT).await?;
     // fork: a request that asks to change protocol is passed on asking for it too, when
     // there is a client connection to join to the target's ([`ProtocolSwitch`]).
     let upgrading = switch.and_then(|switch| requested_protocol(request).map(|protocol| (switch, protocol)));
@@ -355,7 +380,7 @@ async fn exchange(
             .map_err(|error| Failure::Unreachable(format!("request: {error}")))
     })
     .await
-    .map_err(|_| Failure::TimedOut)??;
+    .map_err(|_| Failure::IdleTimedOut)??;
     if response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
         if let Some((switch, requested)) = upgrading {
             // The protocol the target switched to, which is the one asked for unless the
@@ -395,7 +420,7 @@ async fn exchange(
         .await
         .map_err(|error| {
             if error.downcast_ref::<TargetWentIdle>().is_some() {
-                Failure::TimedOut
+                Failure::IdleTimedOut
             } else {
                 Failure::Unreachable(format!("response body: {error}"))
             }
@@ -642,6 +667,35 @@ mod tests {
         assert!(headers.contains(&("x-forwarded-proto".to_string(), "http".to_string())));
         assert!(headers.contains(&("x-forwarded-port".to_string(), "80".to_string())));
         assert_eq!(headers.iter().filter(|(name, _)| name == "x-forwarded-proto").count(), 1);
+    }
+
+    // fork: a target that takes the TCP connection but never completes the TLS handshake (an
+    // overloaded Traefik on staging, 2026-12-21) is a connect timeout, not an idle target. The
+    // log called it "sent nothing for the idle timeout" after 12 s, with an idle timeout of 60 s.
+    #[tokio::test]
+    async fn a_connection_that_does_not_open_in_time_is_a_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(socket);
+        });
+        let opened = connect("127.0.0.1", port, Transport::Https, Duration::from_millis(200)).await;
+        held.abort();
+        match opened {
+            Err(failure @ Failure::ConnectTimedOut) => assert_eq!(failure.status(), 504),
+            Err(other) => panic!("a handshake that never completes is {other:?}, want ConnectTimedOut"),
+            Ok(_) => panic!("the connection opened without a handshake"),
+        }
+    }
+
+    // As on AWS: a connect timeout and an idle target are both a 504, a refused connection a 502.
+    #[test]
+    fn timeouts_answer_504_and_an_unreached_target_502() {
+        assert_eq!(Failure::ConnectTimedOut.status(), 504);
+        assert_eq!(Failure::IdleTimedOut.status(), 504);
+        assert_eq!(Failure::Unreachable("refused".to_string()).status(), 502);
     }
 
     #[test]
