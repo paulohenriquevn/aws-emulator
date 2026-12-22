@@ -355,6 +355,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             Ok(blob) => blob,
             Err(error) => {
                 ::tracing::error!(%error, "an ECR upload file could not be closed into a blob");
+                // Its bytes went with the failed promotion, so the upload is closed too: the
+                // client starts it again rather than completing an empty one.
+                store.uploads.remove(&input.upload_id);
                 return Err(refusal(
                     "the layer could not be stored",
                     &caller_akid,

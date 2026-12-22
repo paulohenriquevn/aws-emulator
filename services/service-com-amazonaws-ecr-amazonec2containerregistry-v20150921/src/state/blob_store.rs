@@ -127,6 +127,11 @@ fn delete_abandoned_default_directories(temp: &Path) {
         if !directory.join(LOCK_FILE).is_file() {
             continue;
         }
+        // A process with that id is running, possibly between creating its directory and
+        // taking its lock: the directory is its own, whatever the lock says.
+        if Path::new("/proc").join(pid).exists() {
+            continue;
+        }
         // Held while the subdirectory is deleted, so a process that starts meanwhile with
         // this id waits for nothing it could lose.
         let Ok(Some(_lock)) = try_lock(&directory) else {
@@ -156,7 +161,10 @@ fn lay_out() -> Result<Layout, String> {
         Some(directory) => directory,
         None => {
             let temp = std::env::temp_dir();
-            delete_abandoned_default_directories(&temp);
+            // Only where `/proc` tells a running process from an ended one.
+            if Path::new("/proc/self").exists() {
+                delete_abandoned_default_directories(&temp);
+            }
             temp.join(format!("{DEFAULT_DIRECTORY_PREFIX}{}", std::process::id()))
         }
     };
@@ -318,7 +326,7 @@ impl UploadSpool {
         let written = file.write_all(bytes);
         if let Err(error) = written {
             if self.rewind_to(self.len).is_err() {
-                self.broken = true;
+                self.break_file();
             }
             return Err(error);
         }
@@ -333,11 +341,22 @@ impl UploadSpool {
             return Ok(());
         }
         if let Err(error) = self.rewind_to(len) {
-            self.broken = true;
+            self.break_file();
             return Err(error);
         }
         self.len = len;
         Ok(())
+    }
+
+    /// Give up on the file after a failed write could not be undone: it may hold bytes the
+    /// upload never accepted, which the budget does not count, so it is removed now and
+    /// every later use of the spool is refused.
+    fn break_file(&mut self) {
+        self.broken = true;
+        if let Some((file, path)) = self.file.take() {
+            drop(file);
+            remove_or_warn(&path, "the file of an ECR upload whose write could not be undone");
+        }
     }
 
     /// An error once a failed write left the file holding bytes the upload did not accept.

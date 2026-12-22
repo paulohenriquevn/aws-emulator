@@ -664,8 +664,11 @@ fn finish_upload(
             ::tracing::error!(%error, "an ECR upload file could not be read for its digest");
             // The session goes back to what it held before this request, so the client can
             // send the same final chunk again.
+            // A session that cannot be put back is closed: the client starts the upload
+            // again rather than resuming one that reports bytes it never kept.
             if let Err(error) = upload.received.truncate(held_before) {
                 ::tracing::error!(%error, "an ECR upload file could not be cut back to its last chunk");
+                store.uploads.remove(upload_id);
             }
             return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
         }
@@ -673,6 +676,7 @@ fn finish_upload(
     if digest != claimed {
         if let Err(error) = upload.received.truncate(held_before) {
             ::tracing::error!(%error, "an ECR upload file could not be cut back to its last chunk");
+            store.uploads.remove(upload_id);
             return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
         }
         return registry_error(400, "DIGEST_INVALID", DIGEST_INVALID_MESSAGE);
