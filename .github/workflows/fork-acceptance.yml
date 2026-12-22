@@ -353,6 +353,11 @@ jobs:
       - name: Docker push to the ECR registry endpoint
         run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all registry_v2
 
+      # A delete frees the blobs no other image references, so a registry that pushes and
+      # deletes images all day does not refuse every push with 413 (#68).
+      - name: Deleting an image frees its blobs
+        run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all deleted_image_blob_release
+
       - name: The S3 object store ceilings come from the environment
         # The whole S3 suite: every write path reads the ceilings through the functions the
         # environment sets, and the suites that fill a bucket to its ceiling prove the

@@ -233,6 +233,9 @@ impl<Eng> BatchDeleteImage<Eng> {
 
         let mut deleted = Vec::new();
         let mut failures = Vec::new();
+        // The manifests of the images this batch removes, whose blobs are released once
+        // the deletes are done.
+        let mut removed_manifests = Vec::new();
         // One answer per requested identifier, in request order. The resolution is the
         // repository's own, so an identifier is read here exactly as every other
         // operation that takes one reads it.
@@ -271,7 +274,9 @@ impl<Eng> BatchDeleteImage<Eng> {
                         image.tags.remove(&tag);
                         // The last tag is gone, so the image goes with it.
                         if image.tags.is_empty() {
-                            repo.images.remove(&digest);
+                            if let Some(gone) = repo.images.remove(&digest) {
+                                removed_manifests.push(gone.manifest);
+                            }
                         }
                     }
                     deleted.push(ImageIdentifier {
@@ -283,7 +288,9 @@ impl<Eng> BatchDeleteImage<Eng> {
                     for tag in &tags {
                         repo.tag_index.remove(tag);
                     }
-                    repo.images.remove(&digest);
+                    if let Some(gone) = repo.images.remove(&digest) {
+                        removed_manifests.push(gone.manifest);
+                    }
                     deleted.extend(identifiers);
                 }
             }
@@ -292,6 +299,7 @@ impl<Eng> BatchDeleteImage<Eng> {
         // The repository's image set changed, and a manifest list's size is a statement
         // about the images stored beside it, so what every remaining image reports is
         // recomputed once the deletes are done.
+        repo.release_blobs_of(&removed_manifests);
         repo.refresh_image_sizes();
 
         // Both members are reported, empty or not: the answer to a batch is the two
