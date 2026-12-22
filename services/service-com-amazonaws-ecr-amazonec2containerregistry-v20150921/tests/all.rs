@@ -19,6 +19,8 @@ mod authorization_token;
 mod batch_get_image;
 #[path = "all/create_repository_contract.rs"]
 mod create_repository_contract;
+#[path = "all/deleted_image_blob_release.rs"]
+mod deleted_image_blob_release;
 #[path = "all/error_message_construction.rs"]
 mod error_message_construction;
 #[path = "all/image_action_events.rs"]
