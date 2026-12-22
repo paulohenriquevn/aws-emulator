@@ -117,7 +117,18 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
     /// Build this service from the shared engine. The engine is threaded into the
     /// generated [`ServiceDefinition`], which constructs each operation from it; the
     /// operation's behaviour lives in that operation's own `impl Operation`.
+    ///
+    /// fork: the blob directory a layer's bytes are written under is laid out here, so an
+    /// emulator that cannot write it refuses to start, naming the directory and
+    /// `EMULATOR_ECR_BLOB_DIR`, rather than failing its first push (#68).
+    ///
+    /// # Panics
+    ///
+    /// When the blob directory cannot be laid out ([`crate::state::blob_store::prepare`]).
     pub fn new(engine: Arc<Eng>) -> Self {
+        if let Err(refusal) = crate::state::blob_store::prepare() {
+            panic!("{refusal}");
+        }
         Self {
             entry: crate::ServiceDefinition::new(Arc::clone(&engine)),
             engine,
@@ -699,8 +710,26 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         };
 
         // A `GET` carries the layer's bytes and a `HEAD` reports its length without them.
-        layer_response(&blob.content, req.method() == "GET")
+        let content = blob.content.clone();
+        drop(store);
+        layer_response(req, content.as_ref(), req.method() == "GET")
     }
+}
+
+/// fork: the body of a download of `blob` (#68). A request that arrived on a listener
+/// carries a [`::emulator_server::ResponseBodySlot`], and the blob's file is left there to be
+/// read a chunk at a time as the client takes it, so the response itself is empty; a
+/// request made in process carries none, and the file is read whole into the body.
+pub(crate) fn stored_blob_body(
+    req: &RtRequest,
+    blob: &crate::state::blob_store::StoredBlob,
+) -> ::std::io::Result<SdkBody> {
+    if let Some(slot) = req.extension::<::emulator_server::ResponseBodySlot>() {
+        let streamed = crate::state::blob_store::BlobBody::new(blob)?;
+        slot.put(::emulator_server::RelayedBody::new(streamed));
+        return Ok(SdkBody::empty());
+    }
+    Ok(SdkBody::from(blob.read_all()?))
 }
 
 /// Run `work`, which can hold its thread for as long as a layer takes to hash, so that the
@@ -759,11 +788,21 @@ fn method_not_allowed() -> RtResponse {
 /// own length.
 ///
 /// `with_body` is false for a `HEAD`, which reports the layer's length without its bytes.
-fn layer_response(content: &::bytes::Bytes, with_body: bool) -> RtResponse {
-    let body = if with_body {
-        SdkBody::from(content.clone())
-    } else {
-        SdkBody::empty()
+fn layer_response(
+    req: &RtRequest,
+    content: Option<&crate::state::blob_store::StoredBlob>,
+    with_body: bool,
+) -> RtResponse {
+    let length = content.map_or(0, crate::state::blob_store::StoredBlob::len);
+    let body = match content {
+        Some(blob) if with_body => match stored_blob_body(req, blob) {
+            Ok(body) => body,
+            Err(error) => {
+                ::tracing::error!(%error, "an ECR layer file could not be read for a download");
+                return download_error(500, "InternalError", "the layer could not be read");
+            }
+        },
+        _ => SdkBody::empty(),
     };
     let mut response = RtResponse::new(status(200), body);
     response
@@ -771,7 +810,7 @@ fn layer_response(content: &::bytes::Bytes, with_body: bool) -> RtResponse {
         .insert("content-type", crate::state::LAYER_DOWNLOAD_CONTENT_TYPE);
     response
         .headers_mut()
-        .insert("content-length", content.len().to_string());
+        .insert("content-length", length.to_string());
     response
 }
 

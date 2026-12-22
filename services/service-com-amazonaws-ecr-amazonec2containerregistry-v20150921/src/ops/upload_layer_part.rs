@@ -368,6 +368,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                             },
                         ),
                     ),
+                    // fork: the registry could not write the part to the upload's file (#68):
+                    // its own fault, not the request's.
+                    crate::state::LayerPartRejection::StorageFailed => (
+                        "the part could not be stored",
+                        UploadLayerPartErrorModeled::ServerException(ServerException {
+                            message: Some(
+                                "the registry could not store the layer part; retry it".to_string(),
+                            ),
+                        }),
+                    ),
                 };
                 return Err(refusal(reason, &caller_akid, error).into());
             }

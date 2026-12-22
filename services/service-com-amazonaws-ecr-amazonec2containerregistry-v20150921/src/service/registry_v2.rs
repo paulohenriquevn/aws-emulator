@@ -542,8 +542,8 @@ fn start_blob_upload(
         return refused;
     }
     if let Some(claimed) = query_parameter(req, "digest") {
-        let content = request_body(req).unwrap_or_default().to_vec();
-        return register_blob(&mut store, repository_name, &claimed, content);
+        let content = request_body(req).unwrap_or_default();
+        return register_monolithic_blob(&mut store, repository_name, &claimed, content);
     }
     let Ok(upload_id) = store.open_layer_upload(repository_name, now) else {
         return registry_error(429, "TOOMANYREQUESTS", UPLOAD_CAPACITY_MESSAGE);
@@ -577,7 +577,7 @@ fn append_to_upload(
     if let Err(response) = append_chunk(upload, req, chunk, has_budget) {
         return response;
     }
-    let received = upload.received_bytes.len();
+    let received = upload.received_len();
     session_response(202, repository_name, upload_id, received)
 }
 
@@ -602,7 +602,7 @@ fn append_chunk(
                 registry_error(416, "BLOB_UPLOAD_INVALID", RANGE_NOT_SATISFIABLE_MESSAGE);
             refused
                 .headers_mut()
-                .insert("range", received_range(upload.received_bytes.len()));
+                .insert("range", received_range(upload.received_len()));
             return Err(refused);
         }
     }
@@ -613,11 +613,19 @@ fn append_chunk(
         return Err(registry_error(413, "BLOB_UPLOAD_INVALID", CAPACITY_MESSAGE));
     }
     let last_byte = first_byte.saturating_add(i64::try_from(chunk.len()).unwrap_or(i64::MAX) - 1);
-    upload
-        .receive_part(first_byte, last_byte, chunk)
-        .map(|_| ())
-        .map_err(|_| registry_error(413, "BLOB_UPLOAD_INVALID", CAPACITY_MESSAGE))
+    upload.receive_part(first_byte, last_byte, chunk).map(|_| ()).map_err(|rejection| match rejection {
+        // fork: the registry could not write the chunk to the upload's file (#68): its own
+        // fault, and the session stays as the last chunk left it.
+        crate::state::LayerPartRejection::StorageFailed => {
+            registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE)
+        }
+        _ => registry_error(413, "BLOB_UPLOAD_INVALID", CAPACITY_MESSAGE),
+    })
 }
+
+/// fork: what a registry request is answered when the registry could not write or read the
+/// file a blob's bytes are kept in (#68).
+const STORAGE_FAILED_MESSAGE: &str = "the registry could not store the blob; retry the upload";
 
 /// Finish an upload session (`PUT …/uploads/<uuid>?digest=`): append the final chunk the
 /// request carries, if any, verify the assembled bytes hash to the digest the client
@@ -645,16 +653,42 @@ fn finish_upload(
     let Some(claimed) = query_parameter(req, "digest") else {
         return registry_error(400, "DIGEST_INVALID", DIGEST_INVALID_MESSAGE);
     };
-    let held_before = upload.received_bytes.len();
+    let held_before = upload.received_len();
     if let Err(response) = append_chunk(upload, req, chunk, has_budget) {
         return response;
     }
-    if crate::state::content_digest(&upload.received_bytes) != claimed {
-        upload.received_bytes.truncate(held_before);
+    // fork: the digest is read from the upload's file (#68).
+    let digest = match upload.received.digest() {
+        Ok(digest) => digest,
+        Err(error) => {
+            ::tracing::error!(%error, "an ECR upload file could not be read for its digest");
+            // The session goes back to what it held before this request, so the client can
+            // send the same final chunk again.
+            if let Err(error) = upload.received.truncate(held_before) {
+                ::tracing::error!(%error, "an ECR upload file could not be cut back to its last chunk");
+            }
+            return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
+        }
+    };
+    if digest != claimed {
+        if let Err(error) = upload.received.truncate(held_before) {
+            ::tracing::error!(%error, "an ECR upload file could not be cut back to its last chunk");
+            return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
+        }
         return registry_error(400, "DIGEST_INVALID", DIGEST_INVALID_MESSAGE);
     }
-    let assembled = ::std::mem::take(&mut upload.received_bytes);
-    let answered = register_blob(&mut store, repository_name, &claimed, assembled);
+    // The digest matched, so the upload's file becomes the blob's: synced, then renamed,
+    // so no file that names itself a blob holds anything else.
+    let assembled = ::std::mem::take(&mut upload.received);
+    let blob = match assembled.into_blob() {
+        Ok(blob) => blob,
+        Err(error) => {
+            ::tracing::error!(%error, "an ECR upload file could not be closed into a blob");
+            store.uploads.remove(upload_id);
+            return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
+        }
+    };
+    let answered = register_stored_blob(&mut store, repository_name, &claimed, blob);
     if answered.status().as_u16() == 201 {
         store.uploads.remove(upload_id);
     }
@@ -668,15 +702,38 @@ fn finish_upload(
 /// ([`register_layer_blob`](crate::state::Repo::register_layer_blob)), the very one
 /// `CompleteLayerUpload` makes. A blob the repository already holds is a success here, as a
 /// registry PUT is: the client's bytes are the ones the repository holds.
-fn register_blob(
+fn register_monolithic_blob(
     store: &mut crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
     repository_name: &str,
     claimed: &str,
-    content: Vec<u8>,
+    content: &[u8],
 ) -> RtResponse {
-    if crate::state::content_digest(&content) != claimed {
+    if crate::state::content_digest(content) != claimed {
         return registry_error(400, "DIGEST_INVALID", DIGEST_INVALID_MESSAGE);
     }
+    if !store.has_byte_budget_for(content.len()) {
+        return registry_error(413, "BLOB_UPLOAD_INVALID", CAPACITY_MESSAGE);
+    }
+    // fork: the bytes go to a file of the blob store (#68), written only once the digest
+    // and the budget hold.
+    let blob = match crate::state::blob_store::store_bytes(content) {
+        Ok(blob) => blob,
+        Err(error) => {
+            ::tracing::error!(%error, "a pushed ECR blob could not be written to its file");
+            return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
+        }
+    };
+    register_stored_blob(store, repository_name, claimed, blob)
+}
+
+/// Register `content`, already in a file of the blob store and verified to hash to
+/// `claimed`, on `repository_name`: `201` addressing the blob, or the refusal.
+fn register_stored_blob(
+    store: &mut crate::state::ComAmazonawsEcrAmazonec2containerregistryV20150921State,
+    repository_name: &str,
+    claimed: &str,
+    content: crate::state::blob_store::StoredBlob,
+) -> RtResponse {
     if !store.has_byte_budget_for(content.len()) {
         return registry_error(413, "BLOB_UPLOAD_INVALID", CAPACITY_MESSAGE);
     }
@@ -704,7 +761,7 @@ fn upload_status(
     let Some(upload) = store.upload_mut(repository_name, upload_id) else {
         return registry_error(404, "BLOB_UPLOAD_UNKNOWN", BLOB_UPLOAD_UNKNOWN_MESSAGE);
     };
-    let received = upload.received_bytes.len();
+    let received = upload.received_len();
     session_response(204, repository_name, upload_id, received)
 }
 
@@ -853,12 +910,30 @@ fn serve_blob(
     let Some(blob) = repo.layer_blobs.get(digest) else {
         return registry_error(404, "BLOB_UNKNOWN", BLOB_UNKNOWN_MESSAGE);
     };
-    content_response(
-        &blob.content,
-        BLOB_CONTENT_TYPE,
-        &blob.digest,
-        req.method() == "GET",
-    )
+    let content = blob.content.clone();
+    let blob_digest = blob.digest.clone();
+    drop(store);
+    // fork: a blob's bytes are in a file of the blob store (#68), streamed to a listener's
+    // client as it reads them.
+    let length = content.as_ref().map_or(0, crate::state::blob_store::StoredBlob::len);
+    let body = match &content {
+        Some(stored) if req.method() == "GET" => match crate::service::stored_blob_body(req, stored) {
+            Ok(body) => body,
+            Err(error) => {
+                ::tracing::error!(%error, "an ECR blob file could not be read for a pull");
+                return registry_error(500, "UNKNOWN", STORAGE_FAILED_MESSAGE);
+            }
+        },
+        _ => SdkBody::empty(),
+    };
+    let mut response = RtResponse::new(status(200), body);
+    registry_headers(&mut response);
+    response.headers_mut().insert("content-type", BLOB_CONTENT_TYPE.to_string());
+    response.headers_mut().insert("content-length", length.to_string());
+    response
+        .headers_mut()
+        .insert(CONTENT_DIGEST_HEADER, blob_digest);
+    response
 }
 
 /// `media_type` when it is one this plane may state in a `Content-Type`, and the generic

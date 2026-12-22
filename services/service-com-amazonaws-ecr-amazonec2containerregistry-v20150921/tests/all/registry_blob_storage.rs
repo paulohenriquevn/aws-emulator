@@ -226,3 +226,40 @@ async fn child_starts_over_what_an_earlier_process_left() {
         "the new layer counts by the size of its file"
     );
 }
+
+const LOCKED_CHILD: &str = "registry_blob_storage::child_refuses_a_directory_another_emulator_holds";
+
+/// A second emulator pointed at a blob directory a running one holds refuses to start,
+/// rather than deleting the running one's blobs, and the running one's files stay.
+#[test]
+fn a_directory_another_emulator_holds_is_refused() {
+    let dir = case_directory("locked");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("ecr-blobs.lock"))
+        .expect("the lock file");
+    held.try_lock().expect("this test holds the lock, as a running emulator would");
+    let live_blob = dir.join(OWNED_SUBDIR).join("blobs").join("1");
+    std::fs::create_dir_all(live_blob.parent().expect("a parent")).expect("the live blob's directory");
+    std::fs::write(&live_blob, b"a running emulator's blob").expect("the live blob");
+
+    run_child(LOCKED_CHILD, &[(BLOB_DIR_ENV, dir.display().to_string())]);
+
+    assert!(live_blob.exists(), "the running emulator's blob must stay");
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run only by [`a_directory_another_emulator_holds_is_refused`].
+#[test]
+#[ignore = "runs in a child process that a_directory_another_emulator_holds_is_refused starts"]
+#[should_panic(expected = "is in use by another emulator")]
+fn child_refuses_a_directory_another_emulator_holds() {
+    if std::env::var_os(BLOB_DIR_ENV).is_none() {
+        panic!("is in use by another emulator: skipped, {BLOB_DIR_ENV} is unset so this is not the child run");
+    }
+    let _ = emulator_with_engine();
+}

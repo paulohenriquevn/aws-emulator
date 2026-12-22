@@ -24,15 +24,37 @@ use smithy_server_runtime::MultiServiceRouter;
 
 use crate::wire::{call, emulator_with_engine, ok, refused, REGISTRY_ID};
 
+/// What the store holds for one upload, read out of it: the record, and the bytes its file
+/// has received.
+struct StoredUpload {
+    repository_name: String,
+    part_size: i64,
+    received_bytes: Vec<u8>,
+    last_byte_received: Option<i64>,
+}
+
+impl StoredUpload {
+    /// The last byte the upload holds, as the store reports it.
+    fn last_byte_received(&self) -> Option<i64> {
+        self.last_byte_received
+    }
+}
+
 /// The upload `upload_id`, as the store holds it.
-fn stored_upload(engine: &Arc<engine::InMemoryEngine>, upload_id: &str) -> state::LayerUpload {
-    state::service_state(&**engine)
-        .expect("the ecr store is reachable from the engine the router was built over")
-        .lock()
+fn stored_upload(engine: &Arc<engine::InMemoryEngine>, upload_id: &str) -> StoredUpload {
+    let store = state::service_state(&**engine)
+        .expect("the ecr store is reachable from the engine the router was built over");
+    let store = store.lock();
+    let upload = store
         .uploads
         .get(upload_id)
-        .cloned()
-        .unwrap_or_else(|| panic!("upload {upload_id:?} is not in the store"))
+        .unwrap_or_else(|| panic!("upload {upload_id:?} is not in the store"));
+    StoredUpload {
+        repository_name: upload.repository_name.clone(),
+        part_size: upload.part_size,
+        received_bytes: upload.received_bytes().expect("the upload's file reads back"),
+        last_byte_received: upload.last_byte_received(),
+    }
 }
 
 /// `len` layer bytes that depend on `seed`: a deterministic spread over the whole byte
@@ -439,7 +461,7 @@ async fn a_part_is_accepted_only_for_an_upload_of_the_named_repository() {
 /// implementation puts it. The bytes below it are seeded straight into the store (the
 /// suite holds the engine): what is under test is the boundary, not a hundred megabytes
 /// of round trips. With the default registry budget the cap is 512 MiB, so the seed
-/// allocates that much.
+/// writes that much to the upload's file.
 #[tokio::test]
 async fn the_part_past_the_upload_byte_cap_is_refused() {
     let (router, engine) = emulator_with_engine();
@@ -447,7 +469,8 @@ async fn the_part_past_the_upload_byte_cap_is_refused() {
     let upload_id = given_upload(&router, "the upload byte cap", repository_name).await;
 
     // One byte short of the cap, so the next wire call is the one that fills it. The
-    // capacity is reserved up front so appending the last byte reallocates nothing.
+    // bytes go to the upload's file a chunk at a time, so the seed holds one chunk in
+    // memory rather than the whole cap.
     let seeded = state::max_layer_upload_bytes() - 1;
     {
         let store = state::service_state(&*engine).expect("the ecr store");
@@ -455,9 +478,13 @@ async fn the_part_past_the_upload_byte_cap_is_refused() {
         let upload = store
             .upload_mut(repository_name, &upload_id)
             .expect("the upload just opened");
-        let mut received = Vec::with_capacity(state::max_layer_upload_bytes());
-        received.resize(seeded, 0_u8);
-        upload.received_bytes = received;
+        let chunk = vec![0_u8; 8 * 1024 * 1024];
+        let mut left = seeded;
+        while left > 0 {
+            let take = left.min(chunk.len());
+            upload.received.append(&chunk[..take]).expect("the seed is written to the upload's file");
+            left -= take;
+        }
     }
     let seeded = i64::try_from(seeded).expect("the cap fits in an i64");
 

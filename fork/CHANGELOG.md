@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Added
+- `EMULATOR_ECR_BLOB_DIR` names the directory the ECR registry writes layer bytes under. The registry owns the subdirectory `ecr-blobs` there and deletes it when the emulator starts, so blobs live as long as the process, like every other record of the emulator. Without the variable the directory is `aws-emulator-ecr-<pid>` under the system temporary directory, and the ones that emulators which ended without cleaning up left there are deleted. The emulator refuses to start, naming the directory and the variable, when it cannot write there, and when another running emulator holds the directory's lock file `ecr-blobs.lock` (#68)
+
+### Changed
+- ECR keeps the bytes of a layer and of an in-flight upload in files under `EMULATOR_ECR_BLOB_DIR`, not in memory, so the emulator's memory no longer grows with what was pushed, and `EMULATOR_ECR_MAX_STORED_BYTES` is a budget on disk. A blob is written to a temporary file, synced, and renamed into place only after its digest was checked, so a crash never leaves a file that names itself a blob and holds part of one. A pull streams the file to the client. On a staging host the emulator held 9.4 GiB of resident memory after one validation run, and a push was refused with 413 (#68)
+
 ## [0.5.3] - 2026-12-22
 
 ### Fixed
