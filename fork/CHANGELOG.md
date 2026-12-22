@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ## [Unreleased]
 
 ### Fixed
+- ECR: `BatchDeleteImage` frees the layer blobs of a deleted image that no image left in the repository references, and their bytes stop counting against `EMULATOR_ECR_MAX_STORED_BYTES`. A delete used to free only the manifest, so a registry that pushed and deleted images all day refused every blob upload with 413 once the budget was spent (#68)
 - The Application Load Balancer logs a connection to a target that did not open within its 10 s connect timeout as a connect timeout, not as "the target sent nothing for the load balancer's idle timeout". Both still answer 504, as on AWS (#69)
 
 ## [0.5.2] - 2026-12-19
