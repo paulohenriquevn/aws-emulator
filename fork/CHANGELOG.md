@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-22
+
 ### Fixed
 - ECR: `BatchDeleteImage` frees the layer blobs of a deleted image that no image left in the repository references, and their bytes stop counting against `EMULATOR_ECR_MAX_STORED_BYTES`. A delete used to free only the manifest, so a registry that pushed and deleted images all day refused every blob upload with 413 once the budget was spent (#68)
 - The Application Load Balancer logs a connection to a target that did not open within its 10 s connect timeout as a connect timeout, not as "the target sent nothing for the load balancer's idle timeout". Both still answer 504, as on AWS (#69)
@@ -155,7 +157,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.4.2...v0.5.0
