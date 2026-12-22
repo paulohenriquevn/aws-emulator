@@ -353,10 +353,18 @@ impl UploadSpool {
     /// every later use of the spool is refused.
     fn break_file(&mut self) {
         self.broken = true;
+        // The file goes now, so nothing of it is held any more: the budget stops counting
+        // it at once.
+        self.len = 0;
         if let Some((file, path)) = self.file.take() {
             drop(file);
             remove_or_warn(&path, "the file of an ECR upload whose write could not be undone");
         }
+    }
+
+    /// Whether a failed write could not be undone, so the upload can only be closed.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// An error once a failed write left the file holding bytes the upload did not accept.

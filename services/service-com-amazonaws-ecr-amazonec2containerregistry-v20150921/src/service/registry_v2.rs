@@ -575,6 +575,11 @@ fn append_to_upload(
         return registry_error(404, "BLOB_UPLOAD_UNKNOWN", BLOB_UPLOAD_UNKNOWN_MESSAGE);
     };
     if let Err(response) = append_chunk(upload, req, chunk, has_budget) {
+        // fork: a session whose failed write could not be undone is closed, so the client
+        // starts the upload again (#68).
+        if upload.received.is_broken() {
+            store.uploads.remove(upload_id);
+        }
         return response;
     }
     let received = upload.received_len();
@@ -655,6 +660,11 @@ fn finish_upload(
     };
     let held_before = upload.received_len();
     if let Err(response) = append_chunk(upload, req, chunk, has_budget) {
+        // fork: a session whose failed write could not be undone is closed, so the client
+        // starts the upload again (#68).
+        if upload.received.is_broken() {
+            store.uploads.remove(upload_id);
+        }
         return response;
     }
     // fork: the digest is read from the upload's file (#68).

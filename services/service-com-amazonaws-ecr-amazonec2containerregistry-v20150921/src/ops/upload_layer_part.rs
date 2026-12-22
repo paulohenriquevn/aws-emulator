@@ -315,6 +315,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // request: the repository the upload was opened against, and the byte count it
         // now holds.
         let repository_name = upload.repository_name.clone();
+        // fork: an upload whose failed write could not be undone is closed, so the client
+        // starts it again (#68).
+        if upload.received.is_broken() {
+            store.uploads.remove(&input.upload_id);
+        }
         let last_byte_received = match outcome {
             Ok(last_byte_received) => last_byte_received,
             Err(rejection) => {
