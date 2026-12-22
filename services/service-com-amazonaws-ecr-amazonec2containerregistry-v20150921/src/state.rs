@@ -2359,6 +2359,35 @@ impl Repo {
         }
     }
 
+    /// Drop the blobs only `removed` referenced: each blob a removed manifest names that no
+    /// image this repository still holds names too. The bytes leave
+    /// [`Self::layer_blobs`] and so stop counting against the registry's byte budget
+    /// ([`ComAmazonawsEcrAmazonec2containerregistryV20150921State::caller_bytes_held`]).
+    ///
+    /// Amazon ECR frees the layers of a deleted image that no other image in the
+    /// repository uses; before this, a delete freed only the manifest, and a long-running
+    /// registry refused every push with 413 once deleted images had filled the budget
+    /// (#68). A blob no removed manifest names is left alone: a push in progress uploads
+    /// its blobs before its manifest, and those are referenced by nothing yet.
+    pub fn release_blobs_of(&mut self, removed: &[String]) {
+        let mut unreferenced: BTreeSet<String> = removed
+            .iter()
+            .flat_map(|manifest| manifest_blobs(manifest))
+            .map(|blob| blob.digest)
+            .collect();
+        if unreferenced.is_empty() {
+            return;
+        }
+        for image in self.images.values() {
+            for blob in manifest_blobs(&image.manifest) {
+                unreferenced.remove(&blob.digest);
+            }
+        }
+        for digest in unreferenced {
+            self.layer_blobs.remove(&digest);
+        }
+    }
+
     /// Recompute the `imageSizeInBytes` every image in this repository reports.
     ///
     /// `ImageDetail$imageSizeInBytes` is "the size, in bytes, of the image in the
