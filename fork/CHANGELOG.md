@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-23
+
 ### Changed
 
 - `EMULATOR_IAM_ENFORCE=on`: an ECR call on a named repository is decided with the `Condition` of every statement. The gate passes the evaluator the request tags (`aws:RequestTag/<key>`, `aws:TagKeys`), the repository's own tags (`aws:ResourceTag/<key>`) and the principal's tags (`aws:PrincipalTag/<key>`: an IAM user's tags, or a role's tags with the session's tags laid over them). The repository's tags are also published under ECR's own spelling, `ecr:ResourceTag/<key>`. A `Deny` with a `Condition` now refuses when its condition holds. A clause over any other key, or under an operator the evaluator does not implement, grants nothing and still refuses. A `CreateRepository` carrying tags also needs `ecr:TagResource` on the repository, as on AWS. Calls of other services keep the reading they had (#79)
@@ -174,7 +176,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...v0.5.2
