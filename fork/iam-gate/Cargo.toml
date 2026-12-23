@@ -12,6 +12,8 @@ engine = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
 service-common = { path = "../../services/common" }
+# The ECR store answers the tags a named repository carries (`aws:ResourceTag/`).
+service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 = { workspace = true }
 service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 # The KMS store resolves the key a KMS request names by alias to the key ARN IAM decides on.
 service-com-amazonaws-kms-trentservice = { workspace = true }

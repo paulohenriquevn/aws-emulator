@@ -353,6 +353,13 @@ jobs:
           cargo test -p service-com-amazonaws-iam-awsidentitymanagementv20100508 --lib
           cargo test -p service-com-amazonaws-iam-awsidentitymanagementv20100508 --test all
 
+      # A role's trust policy decides an assume on the session tags the request carries, so
+      # the per-tenant registry role refuses a session that names no tenant.
+      - name: A trust policy condition decides the assume
+        run: >-
+          cargo test -p service-com-amazonaws-sts-awssecuritytokenservicev20110615
+          --test all a_trust_policy_condition_is_decided_against_the_keys_the_mint_determines
+
       - name: Docker push to the ECR registry endpoint
         run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all registry_v2
 

@@ -78,16 +78,131 @@
 //! An expired session credential speaks for nobody: it carries no document and no principal
 //! spelling, so every action it asks for is refused.
 //!
+//! ## Conditions
+//!
+//! A decision carries the request's condition context ([`condition_context`]): the tags the
+//! named repository carries (`aws:ResourceTag/<key>`), the session tags of an assumed-role
+//! caller (`aws:PrincipalTag/<key>`), and, for a call that sets or removes tags, the request's
+//! tags (`aws:RequestTag/<key>`, `aws:TagKeys`). Each family is published, since this service
+//! knows every member of it, so a clause asking for an absent key is decided too. A clause
+//! over any other key leaves its statement undecided, which grants nothing and still refuses
+//! (the shared evaluation's fail-closed reading). The fork's IAM gate builds the context of
+//! the calls it decides through the same function, so the two never read one request apart.
+//!
+//! ## The registry plane
+//!
+//! A `docker push` or `pull` presents the token `GetAuthorizationToken` issued rather than a
+//! signature, so it is decided for the principal the token was issued to, with the session
+//! tags that principal carried at issue ([`registry_refusal`]), on the action the request
+//! stands for (`ecr:PutImage` for a manifest `PUT`, `ecr:BatchCheckLayerAvailability` for a
+//! blob `HEAD`, and so on).
+//!
 //! Resolving the caller goes through STS's own `resolve_caller`, which materialises the
 //! session expiries the clock has already made due before it answers: that write is owed at
 //! the same instant whether or not anybody called, which is why a REPORTING operation of
 //! this service may make this decision — what a later caller sees is unchanged by the read.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
 use ::service_common::iam_authorization::{self as iam, Decision};
+
+/// The `aws:RequestTag/` family: the tags a request asks to set.
+const REQUEST_TAG_FAMILY: &str = "aws:RequestTag/";
+/// The keys of the tags a request sets or removes.
+const TAG_KEYS: &str = "aws:TagKeys";
+/// The `aws:ResourceTag/` family: the tags the repository already carries.
+const RESOURCE_TAG_FAMILY: &str = "aws:ResourceTag/";
+/// ECR's own spelling of the same tags ("ecr:ResourceTag/${TagKey}", the service
+/// authorization reference): one tag, two names for it.
+const ECR_RESOURCE_TAG_FAMILY: &str = "ecr:ResourceTag/";
+/// The `aws:PrincipalTag/` family: the session tags of the calling role session.
+const PRINCIPAL_TAG_FAMILY: &str = "aws:PrincipalTag/";
+
+/// The condition context a call on one repository is decided against: the `(key, value)`
+/// pairs it carries and the keys and key families it models, whose absence from the pairs
+/// means the request carries no value for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionContext {
+    pub pairs: Vec<(String, String)>,
+    pub published: Vec<&'static str>,
+}
+
+/// The condition context of a call on the repository `repository_name`, made by the principal
+/// `principal_arn` carrying the session tags `session_tags` (`None` for a caller that is no
+/// session), that sets the tags `request_tags` and removes the keys `removed_keys`.
+///
+/// The repository's tags are read from this service's store, and a repository it does not
+/// hold carries none: a `CreateRepository` is decided on the tags it asks for alone. The
+/// principal's tags are the IAM user's tags, or a role session's role tags overlaid by its
+/// session tags (a session tag replaces the role tag of the same key), read now.
+pub fn condition_context<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    principal_arn: &str,
+    session_tags: Option<&[(String, String)]>,
+    request_tags: &[(String, String)],
+    removed_keys: &[String],
+    repository_name: &str,
+) -> ConditionContext {
+    let mut context = ConditionContext {
+        pairs: Vec::new(),
+        published: vec![
+            REQUEST_TAG_FAMILY,
+            TAG_KEYS,
+            RESOURCE_TAG_FAMILY,
+            ECR_RESOURCE_TAG_FAMILY,
+            PRINCIPAL_TAG_FAMILY,
+        ],
+    };
+    for (key, value) in request_tags {
+        context.pairs.push((format!("{REQUEST_TAG_FAMILY}{key}"), value.clone()));
+        context.pairs.push((TAG_KEYS.to_string(), key.clone()));
+    }
+    for key in removed_keys {
+        context.pairs.push((TAG_KEYS.to_string(), key.clone()));
+    }
+    if let Some(state) = crate::state::service_state(engine) {
+        let store = state.lock();
+        if let Some(repository) = store.repositories.get(repository_name) {
+            for tag in &repository.tags {
+                for family in [RESOURCE_TAG_FAMILY, ECR_RESOURCE_TAG_FAMILY] {
+                    context.pairs.push((format!("{family}{}", tag.key), tag.value.clone()));
+                }
+            }
+        }
+    }
+    for (key, value) in principal_tags(engine, principal_arn, session_tags) {
+        context.pairs.push((format!("{PRINCIPAL_TAG_FAMILY}{key}"), value));
+    }
+    context
+}
+
+/// The tags of the principal `principal_arn`: an IAM user's own tags, or the tags of a role
+/// session's role with its session tags laid over them. The account's own credential carries
+/// none.
+fn principal_tags<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    principal_arn: &str,
+    session_tags: Option<&[(String, String)]>,
+) -> Vec<(String, String)> {
+    let mut tags: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(iam) = iam_store::service_state(engine) {
+        let store = iam.lock();
+        let entity_tags = match assumed_role_name(principal_arn) {
+            Some(role_name) => store.roles.get(&iam_store::name_key(role_name)).and_then(|role| role.tags.clone()),
+            None => store.users.values().find(|user| user.arn == principal_arn).and_then(|user| user.tags.clone()),
+        };
+        for tag in entity_tags.into_iter().flatten() {
+            tags.insert(tag.key, tag.value);
+        }
+    }
+    for (key, value) in session_tags.into_iter().flatten() {
+        tags.insert(key.clone(), value.clone());
+    }
+    tags.into_iter().collect()
+}
 
 /// This service's IAM action prefix: an action is `ecr:<OperationName>` ("Actions defined by
 /// Amazon Elastic Container Registry", IAM Service Authorization Reference), which is also
@@ -139,6 +254,15 @@ pub struct Caller {
     /// Set when the principal has a policy attached whose document the IAM store does not
     /// hold — an entry of AWS's own catalog (see the module docs).
     pub unreadable_attachment: bool,
+    /// The session tags of an assumed-role caller, its `aws:PrincipalTag/` values; `None`
+    /// for a caller that is no session.
+    pub session_tags: Option<Vec<(String, String)>>,
+    /// The session policies the caller's session was minted with, which cap what its
+    /// identity-based documents grant; empty for a caller no mint scoped.
+    pub session_policies: sts_store::SessionPolicies,
+    /// [`Self::session_policies`] resolved against the IAM store at the instant of the
+    /// request.
+    pub scope: sts_store::ScopingPolicies,
 }
 
 impl Caller {
@@ -190,24 +314,67 @@ pub fn refusal<Eng: Send + Sync + 'static>(
     let action = action_for(operation);
     let resource = repository_resource(ctx, repository_name);
     let caller = caller(engine, ctx);
+    decide(engine, &caller, operation, &action, &resource, repository_name)
+}
+
+/// `Some(message)` when the principal a registry token was issued to may not perform
+/// `ecr:<operation>` on the repository `repository_name`, and `None` when it may: the
+/// decision a registry (`/v2/`) request is taken on, for the principal and session tags the
+/// token recorded and in the Region it was issued in.
+pub fn registry_refusal<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    credential: &crate::state::RegistryCredential,
+    operation: &str,
+    repository_name: &str,
+) -> Option<String> {
+    let action = action_for(operation);
+    let resource = crate::state::repository_arn(&credential.region, repository_name);
+    let caller = caller_of_principal(
+        engine,
+        &credential.principal_arn,
+        credential.session_tags.clone(),
+        credential.session_policies.clone(),
+    );
+    decide(engine, &caller, operation, &action, &resource, repository_name)
+}
+
+/// The one decision of this service: whether the documents in force on `caller` and the
+/// policy of the repository `repository_name` let it perform `action` on `resource`,
+/// against the call's condition context.
+fn decide<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    caller: &Caller,
+    operation: &str,
+    action: &str,
+    resource: &str,
+    repository_name: &str,
+) -> Option<String> {
+    let (action, resource) = (action.to_string(), resource.to_string());
     // The document the repository SHARES itself with, read before the decision and released
     // again: the gate holds no lock while it reads the IAM and STS stores.
     let shared = repository_policy(engine, repository_name);
+    let context = condition_context(engine, &caller.arn, caller.session_tags.as_deref(), &[], &[], repository_name);
 
-    let request = iam::Request::new(&action, &resource, &caller.principals);
+    let request = iam::Request::new(&action, &resource, &caller.principals)
+        .with_context(&context.pairs)
+        .with_published_keys(&context.published);
     let identity = iam::identity_decision(&caller.documents, &request);
     let stated = shared
         .as_deref()
         .map_or(Decision::NotStated, |document| {
             iam::resource_decision(document, &request)
         });
-    if iam::is_allowed(identity, stated) {
-        return None;
-    }
-    // Only the default deny is lifted for the two callers the identity decision cannot
-    // refuse, so an explicit deny in a document that CAN be read still refuses them.
-    if identity != Decision::Denied && stated != Decision::Denied && caller.identity_is_unbounded()
-    {
+    // The session policies cap what the documents grant ("the intersection of the role's
+    // identity-based policy and the session policies"), read the one way every service
+    // reads them (`ScopingPolicies::decision`).
+    let scoped = caller.scope.decision(&request);
+    let granted = iam::is_allowed(identity, stated)
+        // Only the default deny is lifted for the two callers the identity decision cannot
+        // refuse, so an explicit deny in a document that CAN be read still refuses them.
+        || (identity != Decision::Denied
+            && stated != Decision::Denied
+            && caller.identity_is_unbounded());
+    if granted && scoped == Decision::Allowed {
         return None;
     }
     // The refusal is the security-relevant event of this call, so it is attributable in the
@@ -221,15 +388,20 @@ pub fn refusal<Eng: Send + Sync + 'static>(
         principal = %caller.arn,
         action = %action,
         resource = %resource,
-        explicit_deny = identity == Decision::Denied || stated == Decision::Denied,
+        explicit_deny = identity == Decision::Denied || stated == Decision::Denied || scoped == Decision::Denied,
+        capped_by_session_policy = granted,
         "no policy in force permits this caller to reach this repository"
     );
-    Some(not_authorized(
-        &caller.arn,
-        &action,
-        &resource,
-        &withheld_because(identity, stated, &action),
-    ))
+    let because = if granted {
+        if scoped == Decision::Denied {
+            "with an explicit deny in a session policy".to_string()
+        } else {
+            format!("because no session policy allows the {action} action")
+        }
+    } else {
+        withheld_because(identity, stated, &action)
+    };
+    Some(not_authorized(&caller.arn, &action, &resource, &because))
 }
 
 /// The refusal an operation addressing the repository `repository_name` returns for a
@@ -275,15 +447,24 @@ pub fn caller<Eng: Send + Sync + 'static>(
 ) -> Caller {
     let access_key_id = ::engine::extract_akid(&ctx.parts().headers);
     let identity = match sts_store::service_state(engine) {
-        Some(sts) => sts_store::resolve_caller(
+        Some(sts) => sts_store::resolve_request_caller(
             &mut sts.lock(),
             &access_key_id,
             SystemTime::now(),
             ctx.credential_store(),
+            sts_store::ambient_identity(),
         ),
         // No STS store on this engine: the only identity a request can present is the
         // account's own published credential.
-        None => Ok(sts_store::ambient_identity()),
+        None => Ok(sts_store::Caller {
+            identity: sts_store::ambient_identity(),
+            kind: None,
+            source_identity: None,
+            tags: Vec::new(),
+            transitive_tag_keys: Vec::new(),
+            role_arn: None,
+            session_policies: Default::default(),
+        }),
     };
     let identity = match identity {
         Ok(identity) => identity,
@@ -295,38 +476,76 @@ pub fn caller<Eng: Send + Sync + 'static>(
                 documents: Vec::new(),
                 account_credential: false,
                 unreadable_attachment: false,
+                session_tags: None,
+                session_policies: Default::default(),
+                scope: Default::default(),
             }
         }
     };
 
     let mut caller = Caller {
-        account_credential: identity.arn == sts_store::ambient_identity().arn,
-        principals: vec![identity.arn.clone()],
-        arn: identity.arn,
+        account_credential: identity.identity.arn == sts_store::ambient_identity().arn,
+        principals: vec![identity.identity.arn.clone()],
+        arn: identity.identity.arn,
         documents: Vec::new(),
         unreadable_attachment: false,
+        session_tags: identity.kind.is_some().then_some(identity.tags),
+        session_policies: identity.session_policies,
+        scope: Default::default(),
     };
+    if let Some(iam) = iam_store::service_state(engine) {
+        // A LONG-TERM access key: STS's store holds SESSIONS, so its answer for a key it
+        // never minted is the account's ambient identity — but IAM's store maps an access
+        // key id to the user that owns it (`access_keys`, the map `iam:GetUser` resolves a
+        // caller through), so a request signed with one speaks for THAT user and is judged
+        // on the user's policies rather than served as the account. A key the IAM store
+        // does not hold either really is the account's own published credential.
+        let store = iam.lock();
+        if caller.account_credential {
+            if let Some(user) = store
+                .access_keys
+                .get(&access_key_id)
+                .and_then(|record| store.users.get(&record.user_key))
+            {
+                caller.account_credential = false;
+                caller.arn = user.arn.clone();
+                caller.principals = vec![user.arn.clone()];
+            }
+        }
+    }
+    with_policies(engine, caller)
+}
+
+/// The caller a registry token speaks for: the principal `principal_arn` it was issued to,
+/// with the session tags it carried at issue, and the policies in force on it NOW.
+fn caller_of_principal<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    principal_arn: &str,
+    session_tags: Option<Vec<(String, String)>>,
+    session_policies: sts_store::SessionPolicies,
+) -> Caller {
+    let caller = Caller {
+        account_credential: principal_arn == sts_store::ambient_identity().arn,
+        principals: vec![principal_arn.to_string()],
+        arn: principal_arn.to_string(),
+        documents: Vec::new(),
+        unreadable_attachment: false,
+        session_tags,
+        session_policies,
+        scope: Default::default(),
+    };
+    with_policies(engine, caller)
+}
+
+/// `caller` with the identity-based documents in force on it and every spelling a
+/// resource-based policy may name it by.
+fn with_policies<Eng: Send + Sync + 'static>(engine: &Eng, mut caller: Caller) -> Caller {
     let Some(iam) = iam_store::service_state(engine) else {
+        caller.scope = sts_store::session_scoping_documents(None, &caller.session_policies);
         return caller;
     };
     let store = iam.lock();
-    // A LONG-TERM access key: STS's store holds SESSIONS, so its answer for a key it never
-    // minted is the account's ambient identity — but IAM's store maps an access key id to
-    // the user that owns it (`access_keys`, the map `iam:GetUser` resolves a caller
-    // through), so a request signed with one speaks for THAT user and is judged on the
-    // user's policies rather than served as the account. A key the IAM store does not hold
-    // either really is the account's own published credential.
-    if caller.account_credential {
-        if let Some(user) = store
-            .access_keys
-            .get(&access_key_id)
-            .and_then(|record| store.users.get(&record.user_key))
-        {
-            caller.account_credential = false;
-            caller.arn = user.arn.clone();
-            caller.principals = vec![user.arn.clone()];
-        }
-    }
+    caller.scope = sts_store::session_scoping_documents(Some(&store), &caller.session_policies);
     // The IAM identity the principal's policies are held under: an assumed-role session's
     // are the ROLE's, and a long-term key's are the user's own. The role is also a principal
     // a resource-based policy may name the session by, which is how a repository policy

@@ -210,12 +210,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // no repository. The principal the token speaks for is recorded with it, so the
         // pull time of an image pulled with it is withheld exactly when that principal is
         // excluded from pull time recording.
-        let principal_arn = crate::state::authorization::caller(&*self.engine, ctx).arn;
-        state.lock().record_registry_credential(
+        // The session tags too: every request made with the token is decided against the
+        // policies of this principal with these tags, fixed here so the holder of the token
+        // cannot change them.
+        let caller = crate::state::authorization::caller(&*self.engine, ctx);
+        let principal_arn = caller.arn;
+        state.lock().record_registry_credential_of_session(
             &password,
             issued_at,
             expires_at,
             &principal_arn,
+            &crate::state::request_region(ctx.parts()),
+            caller.session_tags,
+            caller.session_policies,
         );
         // The registry endpoint a `docker login` is pointed at: the one this emulator
         // serves the registry API at, for this caller (see the module docs).

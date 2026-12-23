@@ -131,6 +131,38 @@ const MAX_MEDIA_TYPE_LENGTH: usize = 255;
 /// it without the bytes.
 const REGISTRY_READ_METHODS: &str = "GET, HEAD";
 
+/// The message a request the principal behind its token may not make is refused with: the
+/// registry API's `DENIED` wording.
+const DENIED_MESSAGE: &str = "requested access to the resource is denied";
+
+/// The ECR operation a registry request stands for, which is the action it is authorized
+/// as ("Amazon ECR registry permissions": a push takes `ecr:InitiateLayerUpload`,
+/// `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload` and `ecr:PutImage`, a pull
+/// `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer`, and a blob check
+/// `ecr:BatchCheckLayerAvailability`), with the repository it names. `None` for a request
+/// naming no repository, and for a method the endpoint does not serve, which is refused as
+/// unsupported without a decision.
+fn registry_operation<'a>(target: &'a RegistryV2Target, method: &str) -> Option<(&'static str, &'a str)> {
+    let operation = match (target, method) {
+        (RegistryV2Target::Manifest { .. }, "GET" | "HEAD") => "BatchGetImage",
+        (RegistryV2Target::Manifest { .. }, "PUT") => "PutImage",
+        (RegistryV2Target::Blob { .. }, "GET") => "GetDownloadUrlForLayer",
+        (RegistryV2Target::Blob { .. }, "HEAD") => "BatchCheckLayerAvailability",
+        (RegistryV2Target::BlobUploads { .. }, "POST") => "InitiateLayerUpload",
+        (RegistryV2Target::BlobUpload { .. }, "PUT") => "CompleteLayerUpload",
+        (RegistryV2Target::BlobUpload { .. }, "GET" | "PATCH" | "DELETE") => "UploadLayerPart",
+        _ => return None,
+    };
+    let repository_name = match target {
+        RegistryV2Target::Manifest { repository_name, .. }
+        | RegistryV2Target::Blob { repository_name, .. }
+        | RegistryV2Target::BlobUploads { repository_name }
+        | RegistryV2Target::BlobUpload { repository_name, .. } => repository_name.as_str(),
+        RegistryV2Target::Version | RegistryV2Target::Unserved => return None,
+    };
+    Some((operation, repository_name))
+}
+
 /// What a request to the registry's `/v2` path space addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RegistryV2Target {
@@ -281,18 +313,44 @@ impl<Eng: Send + Sync + 'static> EmulatedService<Eng> {
         let Some(password) = presented_password(req) else {
             return unauthorized(req);
         };
-        let principal_arn = {
+        let credential = {
             let mut store = state.lock();
             store.reclaim_expired_registry_credentials(now);
             match store.honoured_registry_credential(&password, now) {
-                Some(honoured) => honoured.principal_arn.clone(),
+                Some(honoured) => honoured.clone(),
                 None => return unauthorized(req),
             }
         };
+        let principal_arn = credential.principal_arn.clone();
 
         // The registry API names an operation by method and path together, so a method an
         // endpoint does not serve is a registry operation this registry does not support.
         let method = req.method();
+
+        // Then whether the principal the token was issued to may take the action the request
+        // stands for on the repository it names, decided as a signed call of that action is
+        // (see `crate::state::authorization`). No lock is held across the decision, which
+        // reads this store again for the repository's tags and policy.
+        if let Some((operation, repository_name)) = registry_operation(target, method) {
+            if let Some(reason) = crate::state::authorization::registry_refusal(
+                &*self.engine,
+                &credential,
+                operation,
+                repository_name,
+            ) {
+                ::tracing::info!(
+                    target: "emulator::audit",
+                    audit = true,
+                    operation,
+                    outcome = "refused_access_denied",
+                    principal = %principal_arn,
+                    repository = %repository_name,
+                    %reason,
+                    "a registry request was refused"
+                );
+                return registry_error(403, "DENIED", DENIED_MESSAGE);
+            }
+        }
         match target {
             RegistryV2Target::Version if is_read(method) => version_check(),
             RegistryV2Target::Version => registry_unsupported(REGISTRY_READ_METHODS),

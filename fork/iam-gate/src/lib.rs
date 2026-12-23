@@ -16,9 +16,17 @@
 //! the reference lists no resource type for is decided against `*`. For such a request a
 //! statement counts only when its `Resource` or `NotResource` covers the ARN, and every ARN
 //! the request names must be allowed, as on AWS, so an `Allow` scoped to
-//! `repository/team-*` does not allow a repository outside it. The values a request's
-//! condition keys would take are not known, so an `Allow` counts whatever its `Condition`
-//! says and a `Deny` with a `Condition` is not applied.
+//! `repository/team-*` does not allow a repository outside it. Outside ECR, the values a
+//! request's condition keys would take are not known, so an `Allow` counts whatever its
+//! `Condition` says and a `Deny` with a `Condition` is not applied.
+//!
+//! An ECR call whose repository is named is decided WITH its conditions ([`IamGate::ecr_context`]):
+//! the gate hands the evaluator the request's tags (`aws:RequestTag/<key>`, `aws:TagKeys`),
+//! the named repository's own tags (`aws:ResourceTag/<key>`) and, for a role session, the
+//! session tags (`aws:PrincipalTag/<key>`). A clause over any other key, or under an
+//! operator the evaluator does not implement, leaves its statement undecided, which grants
+//! nothing and still refuses. A `CreateRepository` that carries tags also needs
+//! `ecr:TagResource` on the repository, as on AWS.
 //!
 //! For every other request (another service, or a request naming a resource the gate cannot
 //! build the ARN of, logged at debug level with the reason) the decision is made on the
@@ -39,6 +47,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ::emulator_server::{CredentialStore, Denied};
+use ::service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::state as ecr_store;
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
 use ::service_com_amazonaws_kms_trentservice::state as kms_store;
 use ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state as sts_store;
@@ -250,18 +259,33 @@ struct Caller {
     administrator: bool,
     /// A grant this emulator cannot read (an AWS managed policy it does not carry).
     unreadable_attachment: bool,
+    /// The session tags of a role session, which are its `aws:PrincipalTag/` values;
+    /// `None` for a caller that is no session, whose principal tags live in IAM and are not
+    /// read here.
+    session_tags: Option<Vec<(String, String)>>,
 }
 
 impl IamGate {
     /// The caller the access key id speaks for, read as Secrets Manager's own gate reads it:
     /// an STS session, else the IAM user owning a long-term key, else the account.
     fn caller(&self, access_key_id: &str, credential_store: &CredentialStore) -> Option<Caller> {
-        let identity = match sts_store::service_state(&*self.engine) {
-            Some(sts) => sts_store::resolve_caller(&mut sts.lock(), access_key_id, SystemTime::now(), credential_store)
-                .ok()?,
-            None => sts_store::ambient_identity(),
+        let (identity, session_tags) = match sts_store::service_state(&*self.engine) {
+            Some(sts) => {
+                let resolved = sts_store::resolve_request_caller(
+                    &mut sts.lock(),
+                    access_key_id,
+                    SystemTime::now(),
+                    credential_store,
+                    sts_store::ambient_identity(),
+                )
+                .ok()?;
+                let tags = resolved.kind.is_some().then_some(resolved.tags);
+                (resolved.identity, tags)
+            }
+            None => (sts_store::ambient_identity(), None),
         };
         let mut caller = Caller {
+            session_tags,
             administrator: identity.arn == sts_store::ambient_identity().arn,
             principals: vec![identity.arn.clone()],
             arn: identity.arn,
@@ -305,41 +329,124 @@ impl IamGate {
     }
 }
 
+/// The condition context of a request whose conditions the gate decides. ECR builds it
+/// ([`ecr_store::authorization::condition_context`]), the same function its own check of a
+/// call reads, so the gate and the service never decide one request against two contexts.
+pub use ::service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::state::authorization::ConditionContext;
+
 /// Whether `caller`'s documents allow `action` on `resource`: read against the resource when
-/// it is known, at the level of the action when it is `None`.
-fn decide(caller: &Caller, action: &str, resource: Option<&str>) -> Result<(), String> {
+/// it is known, at the level of the action when it is `None`. With a `context`, a known
+/// resource is decided with every `Condition` the documents state, against that context.
+fn decide(
+    caller: &Caller,
+    action: &str,
+    resource: Option<&str>,
+    context: Option<&ConditionContext>,
+) -> Result<(), String> {
     if caller.administrator {
         return Ok(());
     }
-    let (read, resource): (fn(&str) -> String, &str) = match resource {
-        Some(resource) => (resource_level, resource),
-        None => (action_level, "*"),
+    let (read, resource, context): (fn(&str) -> String, &str, Option<&ConditionContext>) = match resource {
+        Some(resource) => match context {
+            Some(context) => (str::to_string, resource, Some(context)),
+            None => (resource_level, resource, None),
+        },
+        None => (action_level, "*", None),
     };
-    let documents: Vec<String> = caller.documents.iter().map(|document| read(document)).collect();
-    let request = iam::Request::new(action, resource, &caller.principals);
-    let said = iam::identity_decision(&documents, &request);
-    if said == Decision::Denied {
-        return Err("an explicit deny in an identity-based policy".to_string());
+    let documents = iam::prepare_documents(&caller.documents.iter().map(|document| read(document)).collect::<Vec<_>>());
+    let mut request = iam::Request::new(action, resource, &caller.principals);
+    if let Some(context) = context {
+        request = request.with_context(&context.pairs).with_published_keys(&context.published);
     }
-    if !(iam::is_allowed(said, Decision::NotStated) || caller.unreadable_attachment) {
-        return Err("no identity-based policy allows it".to_string());
+    let outcome = iam::identity_outcome_prepared(&documents, &request);
+    let missing = |outcome: &iam::Outcome| {
+        if outcome.required_context_keys.is_empty() {
+            String::new()
+        } else {
+            format!(" (undecided condition keys: {})", outcome.required_context_keys.join(", "))
+        }
+    };
+    if outcome.decision == Decision::Denied {
+        return Err(format!("an explicit deny in an identity-based policy{}", missing(&outcome)));
+    }
+    if !(iam::is_allowed(outcome.decision, Decision::NotStated) || caller.unreadable_attachment) {
+        return Err(format!("no identity-based policy allows it{}", missing(&outcome)));
     }
     if let Some(boundary) = &caller.boundary {
-        if iam::identity_decision(&[read(boundary)], &request) != Decision::Allowed {
-            return Err("the permissions boundary does not allow it".to_string());
+        let bounded = iam::identity_outcome_prepared(&iam::prepare_documents(&[read(boundary)]), &request);
+        if bounded.decision != Decision::Allowed {
+            return Err(format!("the permissions boundary does not allow it{}", missing(&bounded)));
         }
     }
     Ok(())
 }
 
 /// Whether `caller`'s documents allow `action` on every resource the request names, or on the
-/// action alone when the request's resources are not resolved.
-fn decide_resources(caller: &Caller, action: &str, resources: &Resources) -> Result<(), String> {
+/// action alone when the request's resources are not resolved. `context_of` answers the
+/// condition context a named resource is decided against, `None` where the gate decides no
+/// conditions for it.
+fn decide_resources(
+    caller: &Caller,
+    action: &str,
+    resources: &Resources,
+    context_of: &dyn Fn(&str) -> Option<ConditionContext>,
+) -> Result<(), String> {
     match resources {
-        Resources::Named(arns) if !arns.is_empty() => arns
-            .iter()
-            .try_for_each(|arn| decide(caller, action, Some(arn.as_str())).map_err(|reason| format!("{reason} on {arn}"))),
-        _ => decide(caller, action, None),
+        Resources::Named(arns) if !arns.is_empty() => arns.iter().try_for_each(|arn| {
+            let context = context_of(arn);
+            decide(caller, action, Some(arn.as_str()), context.as_ref()).map_err(|reason| format!("{reason} on {arn}"))
+        }),
+        _ => decide(caller, action, None, None),
+    }
+}
+
+/// The tags an ECR request body asks to set (`tags`, as `CreateRepository` and `TagResource`
+/// take them) and the keys it removes (`tagKeys`, as `UntagResource` takes them).
+fn ecr_request_tags(body: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return (Vec::new(), Vec::new());
+    };
+    let tags = parsed
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|tag| {
+                    let key = tag.get("Key")?.as_str()?;
+                    let value = tag.get("Value").and_then(Value::as_str).unwrap_or_default();
+                    Some((key.to_string(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let removed = parsed
+        .get("tagKeys")
+        .and_then(Value::as_array)
+        .map(|keys| keys.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    (tags, removed)
+}
+
+impl IamGate {
+    /// The condition context an ECR call on the repository `arn` is decided against, built by
+    /// ECR itself: the tags the request sets and the keys it sets or removes, the tags the
+    /// repository carries and the caller's session tags.
+    fn ecr_context(
+        &self,
+        caller: &Caller,
+        request_tags: &[(String, String)],
+        removed_keys: &[String],
+        arn: &str,
+    ) -> ConditionContext {
+        let name = arn.split_once(":repository/").map_or("", |(_, name)| name);
+        ecr_store::authorization::condition_context(
+            &*self.engine,
+            &caller.arn,
+            caller.session_tags.as_deref(),
+            request_tags,
+            removed_keys,
+            name,
+        )
     }
 }
 
@@ -388,10 +495,25 @@ impl ::smithy_server_runtime::RequestAuthorizer for IamGate {
         if let Resources::Unresolved(reason) = &resources {
             tracing::debug!(principal = %caller.arn, %action, %reason, "decided on the action alone: the request's resources are not named");
         }
-        decide_resources(&caller, &action, &resources).map_err(|reason| {
+        let refused = |action: &str, reason: String| {
             tracing::warn!(principal = %caller.arn, %action, ?resources, %reason, "refused by EMULATOR_IAM_ENFORCE");
             refusal(signing_name)
-        })
+        };
+        if signing_name != "ecr" {
+            return decide_resources(&caller, &action, &resources, &|_| None).map_err(|reason| refused(&action, reason));
+        }
+        let (request_tags, removed_keys) = ecr_request_tags(body);
+        let context_of = |arn: &str| {
+            (arn != "*").then(|| self.ecr_context(&caller, &request_tags, &removed_keys, arn))
+        };
+        decide_resources(&caller, &action, &resources, &context_of).map_err(|reason| refused(&action, reason))?;
+        // "To tag a repository when you create it, you must have permission for both the
+        // ecr:CreateRepository and ecr:TagResource actions."
+        if action == "ecr:CreateRepository" && !request_tags.is_empty() {
+            decide_resources(&caller, "ecr:TagResource", &resources, &context_of)
+                .map_err(|reason| refused("ecr:TagResource", reason))?;
+        }
+        Ok(())
     }
 }
 
@@ -407,6 +529,7 @@ mod tests {
             boundary: None,
             administrator: false,
             unreadable_attachment: false,
+            session_tags: None,
         }
     }
 
@@ -431,46 +554,46 @@ mod tests {
     #[test]
     fn a_role_without_the_action_is_refused() {
         let caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":"rds:Describe*","Resource":"*"}]}"#]);
-        assert!(decide(&caller, "rds:CreateDBInstance", None).is_err());
+        assert!(decide(&caller, "rds:CreateDBInstance", None, None).is_err());
     }
 
     #[test]
     fn a_role_with_the_action_is_allowed() {
         let caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":["rds:CreateDBInstance"],"Resource":"*"}]}"#]);
-        assert!(decide(&caller, "rds:CreateDBInstance", None).is_ok());
+        assert!(decide(&caller, "rds:CreateDBInstance", None, None).is_ok());
     }
 
     #[test]
     fn a_grant_scoped_by_resource_and_condition_counts_for_its_action() {
         let caller = role(&[r#"{"Statement":{"Effect":"Allow","Action":"ec2:CreateTags","Resource":"arn:aws:ec2:*:*:security-group/*","Condition":{"Null":{"aws:RequestTag/elbv2.k8s.aws/cluster":"false"}}}}"#]);
-        assert!(decide(&caller, "ec2:CreateTags", None).is_ok());
+        assert!(decide(&caller, "ec2:CreateTags", None, None).is_ok());
     }
 
     #[test]
     fn an_unconditional_deny_on_every_resource_wins_over_an_allow() {
         let caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":"ecr:*","Resource":"*"}]}"#]);
-        assert!(decide(&caller, "ecr:DescribeRepositories", None).is_err());
+        assert!(decide(&caller, "ecr:DescribeRepositories", None, None).is_err());
     }
 
     #[test]
     fn a_scoped_deny_is_not_applied_without_its_resource() {
         let caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":"ec2:*","Resource":"*"},{"Effect":"Deny","Action":"ec2:DeleteTags","Resource":"*","Condition":{"Null":{"aws:ResourceTag/x":"true"}}}]}"#]);
-        assert!(decide(&caller, "ec2:DeleteTags", None).is_ok());
+        assert!(decide(&caller, "ec2:DeleteTags", None, None).is_ok());
     }
 
     #[test]
     fn the_administrator_needs_no_policy() {
         let mut caller = role(&[]);
         caller.administrator = true;
-        assert!(decide(&caller, "rds:CreateDBInstance", None).is_ok());
+        assert!(decide(&caller, "rds:CreateDBInstance", None, None).is_ok());
     }
 
     #[test]
     fn a_boundary_without_the_action_refuses_it() {
         let mut caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#]);
         caller.boundary = Some(r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#.to_string());
-        assert!(decide(&caller, "rds:CreateDBInstance", None).is_err());
-        assert!(decide(&caller, "s3:GetObject", None).is_ok());
+        assert!(decide(&caller, "rds:CreateDBInstance", None, None).is_err());
+        assert!(decide(&caller, "s3:GetObject", None, None).is_ok());
     }
 
     const TENANT_REPOSITORIES: &str =
@@ -481,15 +604,15 @@ mod tests {
         let caller = role(&[TENANT_REPOSITORIES]);
         let inside = "arn:aws:ecr:us-east-1:111122223333:repository/acme-tenants/web";
         let outside = "arn:aws:ecr:us-east-1:111122223333:repository/other/web";
-        assert!(decide(&caller, "ecr:CreateRepository", Some(inside)).is_ok());
-        assert!(decide(&caller, "ecr:CreateRepository", Some(outside)).is_err());
+        assert!(decide(&caller, "ecr:CreateRepository", Some(inside), None).is_ok());
+        assert!(decide(&caller, "ecr:CreateRepository", Some(outside), None).is_err());
     }
 
     #[test]
     fn a_deny_scoped_to_the_resource_wins_when_the_resource_is_known() {
         let caller = role(&[r#"{"Statement":[{"Effect":"Allow","Action":"ecr:*","Resource":"*"},{"Effect":"Deny","Action":"ecr:DeleteRepository","Resource":"arn:aws:ecr:*:*:repository/prod/*"}]}"#]);
-        assert!(decide(&caller, "ecr:DeleteRepository", Some("arn:aws:ecr:us-east-1:111122223333:repository/prod/api")).is_err());
-        assert!(decide(&caller, "ecr:DeleteRepository", Some("arn:aws:ecr:us-east-1:111122223333:repository/dev/api")).is_ok());
+        assert!(decide(&caller, "ecr:DeleteRepository", Some("arn:aws:ecr:us-east-1:111122223333:repository/prod/api"), None).is_err());
+        assert!(decide(&caller, "ecr:DeleteRepository", Some("arn:aws:ecr:us-east-1:111122223333:repository/dev/api"), None).is_ok());
     }
 
     #[test]
@@ -497,24 +620,24 @@ mod tests {
         let caller = role(&[TENANT_REPOSITORIES]);
         let inside = "arn:aws:ecr:us-east-1:111122223333:repository/acme-tenants/web".to_string();
         let outside = "arn:aws:ecr:us-east-1:111122223333:repository/other/web".to_string();
-        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside.clone()])).is_ok());
-        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside, outside])).is_err());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside.clone()]), &|_| None).is_ok());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &Resources::Named(vec![inside, outside]), &|_| None).is_err());
     }
 
     #[test]
     fn an_unresolved_request_is_decided_on_its_action() {
         let caller = role(&[TENANT_REPOSITORIES]);
         let unresolved = Resources::Unresolved("no repository named".to_string());
-        assert!(decide_resources(&caller, "ecr:CreateRepository", &unresolved).is_ok());
-        assert!(decide_resources(&caller, "ecr:DeleteRepository", &unresolved).is_err());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &unresolved, &|_| None).is_ok());
+        assert!(decide_resources(&caller, "ecr:DeleteRepository", &unresolved, &|_| None).is_err());
     }
 
     #[test]
     fn an_action_on_no_resource_type_needs_a_grant_on_every_resource() {
         let caller = role(&[TENANT_REPOSITORIES, r#"{"Statement":[{"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"}]}"#]);
         let everywhere = Resources::Named(vec!["*".to_string()]);
-        assert!(decide_resources(&caller, "ecr:GetAuthorizationToken", &everywhere).is_ok());
-        assert!(decide_resources(&caller, "ecr:CreateRepository", &everywhere).is_err());
+        assert!(decide_resources(&caller, "ecr:GetAuthorizationToken", &everywhere, &|_| None).is_ok());
+        assert!(decide_resources(&caller, "ecr:CreateRepository", &everywhere, &|_| None).is_err());
     }
 
     #[test]
