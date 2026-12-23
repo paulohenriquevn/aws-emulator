@@ -102,6 +102,7 @@
 //! the same instant whether or not anybody called, which is why a REPORTING operation of
 //! this service may make this decision — what a later caller sees is unchanged by the read.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use ::service_com_amazonaws_iam_awsidentitymanagementv20100508::state as iam_store;
@@ -114,6 +115,9 @@ const REQUEST_TAG_FAMILY: &str = "aws:RequestTag/";
 const TAG_KEYS: &str = "aws:TagKeys";
 /// The `aws:ResourceTag/` family: the tags the repository already carries.
 const RESOURCE_TAG_FAMILY: &str = "aws:ResourceTag/";
+/// ECR's own spelling of the same tags ("ecr:ResourceTag/${TagKey}", the service
+/// authorization reference): one tag, two names for it.
+const ECR_RESOURCE_TAG_FAMILY: &str = "ecr:ResourceTag/";
 /// The `aws:PrincipalTag/` family: the session tags of the calling role session.
 const PRINCIPAL_TAG_FAMILY: &str = "aws:PrincipalTag/";
 
@@ -126,14 +130,17 @@ pub struct ConditionContext {
     pub published: Vec<&'static str>,
 }
 
-/// The condition context of a call on the repository `repository_name`, made by a caller
-/// carrying the session tags `session_tags` (`None` for a caller that is no session), that
-/// sets the tags `request_tags` and removes the keys `removed_keys`.
+/// The condition context of a call on the repository `repository_name`, made by the principal
+/// `principal_arn` carrying the session tags `session_tags` (`None` for a caller that is no
+/// session), that sets the tags `request_tags` and removes the keys `removed_keys`.
 ///
 /// The repository's tags are read from this service's store, and a repository it does not
-/// hold carries none: a `CreateRepository` is decided on the tags it asks for alone.
+/// hold carries none: a `CreateRepository` is decided on the tags it asks for alone. The
+/// principal's tags are the IAM user's tags, or a role session's role tags overlaid by its
+/// session tags (a session tag replaces the role tag of the same key), read now.
 pub fn condition_context<Eng: Send + Sync + 'static>(
     engine: &Eng,
+    principal_arn: &str,
     session_tags: Option<&[(String, String)]>,
     request_tags: &[(String, String)],
     removed_keys: &[String],
@@ -141,7 +148,13 @@ pub fn condition_context<Eng: Send + Sync + 'static>(
 ) -> ConditionContext {
     let mut context = ConditionContext {
         pairs: Vec::new(),
-        published: vec![REQUEST_TAG_FAMILY, TAG_KEYS, RESOURCE_TAG_FAMILY],
+        published: vec![
+            REQUEST_TAG_FAMILY,
+            TAG_KEYS,
+            RESOURCE_TAG_FAMILY,
+            ECR_RESOURCE_TAG_FAMILY,
+            PRINCIPAL_TAG_FAMILY,
+        ],
     };
     for (key, value) in request_tags {
         context.pairs.push((format!("{REQUEST_TAG_FAMILY}{key}"), value.clone()));
@@ -154,17 +167,41 @@ pub fn condition_context<Eng: Send + Sync + 'static>(
         let store = state.lock();
         if let Some(repository) = store.repositories.get(repository_name) {
             for tag in &repository.tags {
-                context.pairs.push((format!("{RESOURCE_TAG_FAMILY}{}", tag.key), tag.value.clone()));
+                for family in [RESOURCE_TAG_FAMILY, ECR_RESOURCE_TAG_FAMILY] {
+                    context.pairs.push((format!("{family}{}", tag.key), tag.value.clone()));
+                }
             }
         }
     }
-    if let Some(tags) = session_tags {
-        context.published.push(PRINCIPAL_TAG_FAMILY);
-        for (key, value) in tags {
-            context.pairs.push((format!("{PRINCIPAL_TAG_FAMILY}{key}"), value.clone()));
-        }
+    for (key, value) in principal_tags(engine, principal_arn, session_tags) {
+        context.pairs.push((format!("{PRINCIPAL_TAG_FAMILY}{key}"), value));
     }
     context
+}
+
+/// The tags of the principal `principal_arn`: an IAM user's own tags, or the tags of a role
+/// session's role with its session tags laid over them. The account's own credential carries
+/// none.
+fn principal_tags<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    principal_arn: &str,
+    session_tags: Option<&[(String, String)]>,
+) -> Vec<(String, String)> {
+    let mut tags: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(iam) = iam_store::service_state(engine) {
+        let store = iam.lock();
+        let entity_tags = match assumed_role_name(principal_arn) {
+            Some(role_name) => store.roles.get(&iam_store::name_key(role_name)).and_then(|role| role.tags.clone()),
+            None => store.users.values().find(|user| user.arn == principal_arn).and_then(|user| user.tags.clone()),
+        };
+        for tag in entity_tags.into_iter().flatten() {
+            tags.insert(tag.key, tag.value);
+        }
+    }
+    for (key, value) in session_tags.into_iter().flatten() {
+        tags.insert(key.clone(), value.clone());
+    }
+    tags.into_iter().collect()
 }
 
 /// This service's IAM action prefix: an action is `ecr:<OperationName>` ("Actions defined by
@@ -316,7 +353,7 @@ fn decide<Eng: Send + Sync + 'static>(
     // The document the repository SHARES itself with, read before the decision and released
     // again: the gate holds no lock while it reads the IAM and STS stores.
     let shared = repository_policy(engine, repository_name);
-    let context = condition_context(engine, caller.session_tags.as_deref(), &[], &[], repository_name);
+    let context = condition_context(engine, &caller.arn, caller.session_tags.as_deref(), &[], &[], repository_name);
 
     let request = iam::Request::new(&action, &resource, &caller.principals)
         .with_context(&context.pairs)
@@ -355,12 +392,16 @@ fn decide<Eng: Send + Sync + 'static>(
         capped_by_session_policy = granted,
         "no policy in force permits this caller to reach this repository"
     );
-    Some(not_authorized(
-        &caller.arn,
-        &action,
-        &resource,
-        &withheld_because(identity, stated, &action),
-    ))
+    let because = if granted {
+        if scoped == Decision::Denied {
+            "with an explicit deny in a session policy".to_string()
+        } else {
+            format!("because no session policy allows the {action} action")
+        }
+    } else {
+        withheld_because(identity, stated, &action)
+    };
+    Some(not_authorized(&caller.arn, &action, &resource, &because))
 }
 
 /// The refusal an operation addressing the repository `repository_name` returns for a

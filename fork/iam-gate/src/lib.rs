@@ -441,6 +441,7 @@ impl IamGate {
         let name = arn.split_once(":repository/").map_or("", |(_, name)| name);
         ecr_store::authorization::condition_context(
             &*self.engine,
+            &caller.arn,
             caller.session_tags.as_deref(),
             request_tags,
             removed_keys,
