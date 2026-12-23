@@ -705,13 +705,15 @@ fn a_tenant_session_deletes_only_a_repository_whose_tenant_tag_is_its_own() {
                 ("its own repository", "acme-tenants/tn-a/proj-0001/web", 200),
             ];
             for (case, name, expected) in rows {
-                let (status, body) = ecr(&router, &key, "DeleteRepository", &json!({"repositoryName": name, "force": true})).await;
-                assert_eq!(status, *expected, "case {case}: {body}");
+                // ListTagsForResource is bound to the same tag as the delete: read before the
+                // delete, so the case the session may delete shows it may also read the tags.
                 let (listed, listed_body) =
                     ecr(&router, &key, "ListTagsForResource", &json!({"resourceArn": repository_arn(name)})).await;
+                assert_eq!(listed, *expected, "case {case}: ListTagsForResource: {listed_body}");
+                let (status, body) = ecr(&router, &key, "DeleteRepository", &json!({"repositoryName": name, "force": true})).await;
+                assert_eq!(status, *expected, "case {case}: {body}");
                 let still_there = *expected == 403;
                 if still_there {
-                    assert_eq!(listed, 403, "case {case}: ListTagsForResource is bound to the same tag: {listed_body}");
                     let (admin, admin_body) =
                         ecr(&router, ADMINISTRATOR_KEY, "DescribeRepositories", &json!({"repositoryNames": [name]})).await;
                     assert_eq!(admin, 200, "case {case}: the refused delete removed {name}: {admin_body}");
@@ -1041,4 +1043,32 @@ async fn scoped_session_of(router: &MultiServiceRouter, name: &str, policy: Valu
             .await;
     assert_eq!(status, 200, "AssumeRole: {body}");
     element(&body, "AccessKeyId")
+}
+
+#[test]
+fn an_ecr_resource_tag_and_a_role_tag_decide_like_their_aws_counterparts() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0001/web", &[(TENANT_KEY, "tn-a")]).await;
+            seeded_repository(&router, "acme-tenants/tn-b/proj-0002/web", &[(TENANT_KEY, "tn-b")]).await;
+            // The role carries the tenant as a ROLE tag and the session carries no session tag:
+            // aws:PrincipalTag/ reads the role's tags. The repository tag is matched under ECR's
+            // own spelling, ecr:ResourceTag/.
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": "ecr:DescribeImages",
+                    "Resource": format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/*"),
+                    "Condition": {"StringEquals": {format!("ecr:ResourceTag/{TENANT_KEY}"): format!("${{aws:PrincipalTag/{TENANT_KEY}}}")}}
+                }]
+            });
+            let key = tagged_session_of(&router, "role-tagged-reader", policy, &[]).await;
+            iam(&router, "TagRole", &[("RoleName", "role-tagged-reader"), ("Tags.member.1.Key", TENANT_KEY), ("Tags.member.1.Value", "tn-a")]).await;
+            for (name, expected) in [("acme-tenants/tn-a/proj-0001/web", 200), ("acme-tenants/tn-b/proj-0002/web", 403)] {
+                let (status, body) = ecr(&router, &key, "DescribeImages", &json!({"repositoryName": name})).await;
+                assert_eq!(status, expected, "{name}: {body}");
+            }
+        })
+    });
 }
