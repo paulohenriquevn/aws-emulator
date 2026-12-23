@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-23
+
 ### Added
 - `EMULATOR_ECR_BLOB_DIR` names the directory the ECR registry writes layer bytes under. The registry owns the subdirectory `ecr-blobs` there and deletes it when the emulator starts, so blobs live as long as the process, like every other record of the emulator. Without the variable the directory is `aws-emulator-ecr-<pid>` under the system temporary directory, and on Linux the ones that emulators which ended without cleaning up left there are deleted. The emulator refuses to start, naming the directory and the variable, when it cannot write there, and when another running emulator holds the directory's lock file `ecr-blobs.lock` (#68)
 
@@ -163,7 +165,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.0...v0.5.1
