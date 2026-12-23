@@ -14,6 +14,8 @@
 
 use std::time::SystemTime;
 
+use super::blob_store::StoredBlob;
+
 use super::{
     manifest_media_type, mint_hex, ComAmazonawsEcrAmazonec2containerregistryV20150921State,
     Fault, ImageRecord, LayerBlob, LayerUpload, Repo, MAX_IMAGES_PER_REPOSITORY,
@@ -68,14 +70,15 @@ impl Repo {
     /// exactly these bytes ([`super::content_digest`]).
     ///
     /// A blob the repository already holds is left as it is ([`BlobRegistration::AlreadyHeld`]);
-    /// past [`MAX_LAYERS_PER_REPOSITORY`] a new one is refused. What the bytes are a
-    /// filesystem OF is read once here, while they are in hand, so a later basic image scan
-    /// does not walk the archive again. The media type stays unset: a blob's media type is
-    /// what a manifest referencing it declares.
+    /// past [`MAX_LAYERS_PER_REPOSITORY`] a new one is refused. Either way the `content`
+    /// handed in is dropped, and its file with it. What the bytes are a filesystem OF is
+    /// read once here, from the blob's file, so a later basic image scan does not walk the
+    /// archive again. The media type stays unset: a blob's media type is what a manifest
+    /// referencing it declares.
     pub fn register_layer_blob(
         &mut self,
         digest: &str,
-        content: Vec<u8>,
+        content: StoredBlob,
     ) -> Result<BlobRegistration, LayerCeilingReached> {
         if self.layer_blobs.contains_key(digest) {
             return Ok(BlobRegistration::AlreadyHeld);
@@ -84,7 +87,15 @@ impl Repo {
             return Err(LayerCeilingReached);
         }
         let size = i64::try_from(content.len()).unwrap_or(i64::MAX);
-        let filesystem = super::scan_layer_filesystem(&content);
+        // A blob whose file cannot be read back carries no filesystem this scan could read,
+        // which is what the scan answers for bytes it cannot parse.
+        let filesystem = match content.reader() {
+            Ok(reader) => super::scan_layer_reader(reader),
+            Err(error) => {
+                tracing::warn!(%error, digest, "an ECR blob file could not be read for its scan");
+                super::LayerFilesystem::default()
+            }
+        };
         self.layer_blobs.insert(
             digest.to_string(),
             LayerBlob {
@@ -92,7 +103,7 @@ impl Repo {
                 size: Some(size),
                 media_type: None,
                 filesystem,
-                content: content.into(),
+                content: Some(content),
             },
         );
         Ok(BlobRegistration::Registered)
@@ -182,12 +193,7 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
         let upload_id = new_upload_id();
         self.uploads.insert(
             upload_id.clone(),
-            LayerUpload {
-                repository_name: repository_name.to_string(),
-                part_size: REPORTED_LAYER_PART_SIZE,
-                started_at: now,
-                received_bytes: Vec::new(),
-            },
+            LayerUpload::new(repository_name.to_string(), REPORTED_LAYER_PART_SIZE, now),
         );
         Ok(upload_id)
     }

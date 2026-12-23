@@ -315,6 +315,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // request: the repository the upload was opened against, and the byte count it
         // now holds.
         let repository_name = upload.repository_name.clone();
+        // fork: an upload whose failed write could not be undone is closed, so the client
+        // starts it again (#68).
+        if upload.received.is_broken() {
+            store.uploads.remove(&input.upload_id);
+        }
         let last_byte_received = match outcome {
             Ok(last_byte_received) => last_byte_received,
             Err(rejection) => {
@@ -367,6 +372,16 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
                                 )),
                             },
                         ),
+                    ),
+                    // fork: the registry could not write the part to the upload's file (#68):
+                    // its own fault, not the request's.
+                    crate::state::LayerPartRejection::StorageFailed => (
+                        "the part could not be stored",
+                        UploadLayerPartErrorModeled::ServerException(ServerException {
+                            message: Some(
+                                "the registry could not store the layer part; retry it".to_string(),
+                            ),
+                        }),
                     ),
                 };
                 return Err(refusal(reason, &caller_akid, error).into());

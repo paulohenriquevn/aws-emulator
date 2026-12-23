@@ -12481,6 +12481,7 @@ dependencies = [
  "flate2",
  "hex",
  "http",
+ "http-body",
  "serde_json",
  "service-com-amazonaws-cloudwatch-graniteserviceversion20100801",
  "service-com-amazonaws-iam-awsidentitymanagementv20100508",

@@ -29,13 +29,28 @@ use crate::wire::{call, emulator_with_engine, ok, REGISTRY_ID};
 /// client is told to send parts in therefore cannot exceed it.
 const MAX_LAYER_PART_BYTES: i64 = 20_971_520;
 
+/// What the store records for one upload, read out of it.
+#[derive(Debug)]
+struct UploadRecord {
+    repository_name: String,
+    part_size: i64,
+}
+
 /// The uploads the store holds, by upload id.
-fn stored_uploads(engine: &Arc<engine::InMemoryEngine>) -> BTreeMap<String, state::LayerUpload> {
+fn stored_uploads(engine: &Arc<engine::InMemoryEngine>) -> BTreeMap<String, UploadRecord> {
     state::service_state(&**engine)
         .expect("the ecr store is reachable from the engine the router was built over")
         .lock()
         .uploads
-        .clone()
+        .iter()
+        .map(|(upload_id, upload)| {
+            let record = UploadRecord {
+                repository_name: upload.repository_name.clone(),
+                part_size: upload.part_size,
+            };
+            (upload_id.clone(), record)
+        })
+        .collect()
 }
 
 /// Whether `candidate` has the layout the model gives `UploadId`:
@@ -312,12 +327,11 @@ async fn the_upload_past_the_cap_is_refused() {
         for index in 0..seeded {
             store.uploads.insert(
                 format!("seeded-upload-{index}"),
-                state::LayerUpload {
-                    repository_name: "capped".to_string(),
-                    part_size: state::REPORTED_LAYER_PART_SIZE,
-                    started_at: std::time::SystemTime::now(),
-                    received_bytes: Vec::new(),
-                },
+                state::LayerUpload::new(
+                    "capped".to_string(),
+                    state::REPORTED_LAYER_PART_SIZE,
+                    std::time::SystemTime::now(),
+                ),
             );
         }
     }
@@ -515,12 +529,11 @@ async fn the_registry_bounds_the_caller_bytes_it_retains() {
         for index in 0..fill {
             store.uploads.insert(
                 format!("abandoned-upload-{index}"),
-                state::LayerUpload {
-                    repository_name: "accounted".to_string(),
-                    part_size: state::REPORTED_LAYER_PART_SIZE,
-                    started_at: abandoned_at,
-                    received_bytes: Vec::new(),
-                },
+                state::LayerUpload::new(
+                    "accounted".to_string(),
+                    state::REPORTED_LAYER_PART_SIZE,
+                    abandoned_at,
+                ),
             );
         }
     }

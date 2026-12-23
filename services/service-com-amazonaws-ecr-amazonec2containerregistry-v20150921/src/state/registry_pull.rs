@@ -400,6 +400,15 @@ fn import_through_cache_rule(
     let (manifest, config) = imported_manifest(&upstream);
     let digest = manifest_digest(&manifest);
     let config_digest = content_digest(config.as_bytes());
+    // fork: the configuration blob's bytes go to a file of the blob store (#68), written
+    // before the store is touched so a write that fails leaves it as it was.
+    let config_blob = match super::blob_store::store_bytes(config.as_bytes()) {
+        Ok(blob) => blob,
+        Err(error) => {
+            tracing::error!(%error, "an imported image configuration could not be stored");
+            return None;
+        }
+    };
     let repository = store
         .repositories
         .entry(reference.repository_name.clone())
@@ -414,7 +423,7 @@ fn import_through_cache_rule(
             size: i64::try_from(config.len()).ok(),
             media_type: Some(OCI_IMAGE_CONFIG_MEDIA_TYPE.to_string()),
             filesystem: LayerFilesystem::default(),
-            content: config.into_bytes().into(),
+            content: Some(config_blob),
         },
     );
     repository.images.entry(digest.clone()).or_insert_with(|| {
@@ -747,7 +756,7 @@ mod tests {
                     size: None,
                     media_type: None,
                     filesystem: LayerFilesystem::default(),
-                    content: ::bytes::Bytes::new(),
+                    content: None,
                 },
             );
         }

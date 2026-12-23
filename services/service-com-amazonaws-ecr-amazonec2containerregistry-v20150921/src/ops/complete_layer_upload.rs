@@ -277,14 +277,33 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // is computed over those bytes — "the layer digest calculation performed by
         // Amazon ECR upon receipt of the image layer" — and the byte count the registry
         // records for the blob is its own count of them.
-        let assembled = ::std::mem::take(&mut upload.received_bytes);
-        let digest = crate::state::content_digest(&assembled);
+        // fork: the bytes are in the upload's file (#68), so the digest is read from it.
+        let assembled = ::std::mem::take(&mut upload.received);
+        let digest = match assembled.digest() {
+            Ok(digest) => digest,
+            Err(error) => {
+                ::tracing::error!(%error, "an ECR upload file could not be read for its digest");
+                upload.received = assembled;
+                return Err(refusal(
+                    "the upload could not be read",
+                    &caller_akid,
+                    CompleteLayerUploadErrorModeled::ServerException(ServerException {
+                        message: Some(
+                            "the registry could not read the uploaded layer; retry the completion"
+                                .to_string(),
+                        ),
+                    }),
+                )
+                .into());
+            }
+        };
         let layer_size = i64::try_from(assembled.len()).unwrap_or(i64::MAX);
         let repository_name = upload.repository_name.clone();
         // An upload that accepted no part carries no layer to close: the parts, and
         // therefore the upload, stay exactly as they were so a client can still send
         // them.
         if assembled.is_empty() {
+            upload.received = assembled;
             return Err(refusal(
                 "upload carries no layer part",
                 &caller_akid,
@@ -301,7 +320,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // computed over the bytes it received. A mismatch leaves the upload's bytes in
         // place, so the client can complete it again with the right digest.
         if !input.layer_digests.contains(&digest) {
-            upload.received_bytes = assembled;
+            upload.received = assembled;
             return Err(refusal(
                 "layer digest does not match the assembled layer",
                 &caller_akid,
@@ -329,6 +348,28 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // The registration is the store's own (`register_layer_blob`), shared with the
         // registry endpoint's upload finish, so a blob pushed through either surface is one
         // record of the repository.
+        //
+        // fork: the upload's file becomes the blob's, synced and renamed now that its digest
+        // was checked, so no file that names itself a blob holds anything else (#68).
+        let assembled = match assembled.into_blob() {
+            Ok(blob) => blob,
+            Err(error) => {
+                ::tracing::error!(%error, "an ECR upload file could not be closed into a blob");
+                // Its bytes went with the failed promotion, so the upload is closed too: the
+                // client starts it again rather than completing an empty one.
+                store.uploads.remove(&input.upload_id);
+                return Err(refusal(
+                    "the layer could not be stored",
+                    &caller_akid,
+                    CompleteLayerUploadErrorModeled::ServerException(ServerException {
+                        message: Some(
+                            "the registry could not store the layer; upload it again".to_string(),
+                        ),
+                    }),
+                )
+                .into());
+            }
+        };
         let registration = repo.register_layer_blob(&digest, assembled);
         let Ok(registration) = registration else {
             return Err(refusal(

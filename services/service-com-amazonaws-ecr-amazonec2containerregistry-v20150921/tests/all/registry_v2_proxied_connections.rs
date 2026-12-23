@@ -210,7 +210,12 @@ fn a_layer_download_does_not_stall_a_proxied_connection() {
                 size: None,
                 media_type: None,
                 filesystem: LayerFilesystem::default(),
-                content: vec![1u8; PULLED_LAYER_BYTES].into(),
+                content: Some(
+                    service_com_amazonaws_ecr_amazonec2containerregistry_v20150921::state::blob_store::store_bytes(
+                        &vec![1u8; PULLED_LAYER_BYTES],
+                    )
+                    .expect("the layer is written to the blob store"),
+                ),
             },
         );
 

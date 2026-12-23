@@ -91,6 +91,8 @@ mod published_registry_address;
 mod refusal_message_sources;
 #[path = "all/refusal_wording.rs"]
 mod refusal_wording;
+#[path = "all/registry_blob_storage.rs"]
+mod registry_blob_storage;
 #[path = "all/registry_byte_limit.rs"]
 mod registry_byte_limit;
 #[path = "all/registry_policy.rs"]

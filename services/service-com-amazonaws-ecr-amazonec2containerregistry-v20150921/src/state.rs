@@ -476,11 +476,13 @@ pub struct LayerBlob {
     /// moves a layer's bytes between two records rather than freeing the budget they sit
     /// under.
     ///
-    /// Empty for a DESCRIPTOR read out of a manifest document, which carries a digest, a
-    /// size and a media type and none of the content they describe.
+    /// fork: the bytes are in a file of the blob store ([`blob_store`]), not in the heap,
+    /// so a registry that holds gigabytes of layers does not hold them in memory (#68).
+    /// The file goes when the last handle on it does.
     ///
-    /// Reference counted, so a download is answered without copying the layer.
-    pub content: ::bytes::Bytes,
+    /// `None` for a DESCRIPTOR read out of a manifest document, which carries a digest, a
+    /// size and a media type and none of the content they describe.
+    pub content: Option<blob_store::StoredBlob>,
 }
 
 /// How many levels of manifest list [`Repo::refresh_image_sizes`] resolves when it
@@ -963,7 +965,8 @@ pub const ECR_MAX_LAYER_BYTES: usize = 52_000 * 1024 * 1024;
 
 /// See [`MAX_REPOSITORIES`]: the ceiling on how many bytes ONE in-flight upload
 /// accumulates, through `UploadLayerPart` or a registry `PATCH`/`PUT`. The bytes stay in
-/// memory until the upload is completed or the process ends, so the ceiling is ECR's
+/// the upload's file ([`blob_store::UploadSpool`]) until the upload is completed or the
+/// process ends, so the ceiling is ECR's
 /// maximum layer size ([`ECR_MAX_LAYER_BYTES`]) clipped to the registry-wide budget
 /// ([`max_registry_caller_bytes`]): a layer larger than everything the registry may hold
 /// could never be stored anyway. Past it the part is refused with the
@@ -998,7 +1001,7 @@ pub const MAX_LAYERS_PER_REPOSITORY: usize = 10_000;
 /// repository ([`Repo::layer_blobs`]) and dropping the upload, so what is kept here is
 /// what opening the upload decided — which repository it is for, the part size the
 /// client was told to send, when it was opened — plus the layer bytes received so far.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LayerUpload {
     /// The repository the upload was opened against. An upload id is only valid for
     /// the repository it was issued for, so every later call names both.
@@ -1016,7 +1019,9 @@ pub struct LayerUpload {
     /// where the previous one ended, so this is the prefix of the layer the registry
     /// holds and its length is both the byte count received and the offset the next
     /// part must start at — see [`LayerUpload::receive_part`].
-    pub received_bytes: Vec<u8>,
+    ///
+    /// fork: held in a file of the blob store, not in the heap (#68).
+    pub received: blob_store::UploadSpool,
 }
 
 /// Why a layer part is not accepted into an upload. The caller-facing error each one
@@ -1033,13 +1038,37 @@ pub enum LayerPartRejection {
     NonConsecutivePart,
     /// Accepting the part would take the upload past [`max_layer_upload_bytes`].
     UploadTooLarge,
+    /// fork: the part could not be written to the upload's file (#68). The upload stays
+    /// as the last accepted part left it.
+    StorageFailed,
 }
 
 impl LayerUpload {
+    /// A new upload against `repository_name`, opened at `started_at`, that has received
+    /// nothing yet.
+    pub fn new(repository_name: String, part_size: i64, started_at: SystemTime) -> Self {
+        Self {
+            repository_name,
+            part_size,
+            started_at,
+            received: blob_store::UploadSpool::default(),
+        }
+    }
+
+    /// How many layer bytes the upload has accepted.
+    pub fn received_len(&self) -> usize {
+        self.received.len()
+    }
+
+    /// Every layer byte the upload has accepted, read back from its file.
+    pub fn received_bytes(&self) -> std::io::Result<Vec<u8>> {
+        self.received.read_all()
+    }
+
     /// The offset the next part must start at: the number of bytes already accepted, so
     /// the first part of an upload starts at byte 0.
     pub fn next_part_first_byte(&self) -> i64 {
-        i64::try_from(self.received_bytes.len()).unwrap_or(i64::MAX)
+        i64::try_from(self.received.len()).unwrap_or(i64::MAX)
     }
 
     /// The last byte of the layer this upload has accepted, or `None` while it has
@@ -1074,10 +1103,13 @@ impl LayerUpload {
         if part_first_byte != self.next_part_first_byte() {
             return Err(LayerPartRejection::NonConsecutivePart);
         }
-        if self.received_bytes.len().saturating_add(blob.len()) > max_layer_upload_bytes() {
+        if self.received.len().saturating_add(blob.len()) > max_layer_upload_bytes() {
             return Err(LayerPartRejection::UploadTooLarge);
         }
-        self.received_bytes.extend_from_slice(blob);
+        if let Err(error) = self.received.append(blob) {
+            tracing::error!(%error, "an ECR layer part could not be written to its upload file");
+            return Err(LayerPartRejection::StorageFailed);
+        }
         Ok(self.last_byte_received().unwrap_or(part_last_byte))
     }
 }
@@ -2274,7 +2306,7 @@ impl Repo {
                         size: blob.size,
                         media_type: blob.media_type.clone(),
                         filesystem: blob.filesystem.clone(),
-                        content: ::bytes::Bytes::new(),
+                        content: None,
                     },
                 )
             })
@@ -2856,11 +2888,11 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
             .uploads
             .values()
             .fold(0usize, |held, upload| {
-                held.saturating_add(upload.received_bytes.len())
+                held.saturating_add(upload.received.len())
             });
         self.repositories.values().fold(upload_bytes, |held, repo| {
             let with_blobs = repo.layer_blobs.values().fold(held, |held, blob| {
-                held.saturating_add(blob.content.len())
+                held.saturating_add(blob.content.as_ref().map_or(0, blob_store::StoredBlob::len))
             });
             repo.images.values().fold(with_blobs, |held, image| {
                 held.saturating_add(image.manifest.len())
@@ -4137,7 +4169,7 @@ pub fn manifest_layer_descriptors(manifest: &str) -> Vec<LayerBlob> {
                 size: None,
                 media_type: None,
                 filesystem: LayerFilesystem::default(),
-                content: ::bytes::Bytes::new(),
+                content: None,
             })
         }));
     }
@@ -4156,7 +4188,7 @@ fn blob_descriptor(descriptor: &serde_json::Value) -> Option<LayerBlob> {
         // A descriptor carries no blob content: the bytes, and what reading them
         // identified, live on the repository's own record of the blob.
         filesystem: LayerFilesystem::default(),
-        content: ::bytes::Bytes::new(),
+        content: None,
     })
 }
 
@@ -4320,6 +4352,9 @@ pub mod pull_metrics;
 /// handler names the part of the store it reads) here, so a handler reaches it as
 /// `crate::state::signing::…` like every other part of this store.
 pub mod signing;
+/// fork: where the bytes of a layer and of an in-flight upload are kept — files under the
+/// blob directory, not the heap (#68) — in `state/blob_store.rs`.
+pub mod blob_store;
 mod image_scan;
 mod layer_download;
 /// The endpoint a registry address this service announces names, and the repository URI
