@@ -1019,9 +1019,13 @@ fn a_registry_credential_minted_under_a_session_policy_reaches_only_what_the_ses
                 assert_eq!(checked, *expected, "case {case}: blob check: {checked_body}");
                 let (described, described_body) =
                     ecr(&router, &key, "DescribeImages", &json!({"repositoryName": name})).await;
-                let signed = if *expected == 403 { 403 } else { 200 };
+                // The router's gate lets the call through, since the role allows it; ECR's own
+                // authorization refuses it for the session policy, with the status AWS's
+                // Common Errors table gives AccessDeniedException: 400.
+                let signed = if *expected == 403 { 400 } else { 200 };
                 assert_eq!(described, signed, "case {case}: DescribeImages: {described_body}");
-                if signed == 403 {
+                if signed == 400 {
+                    assert!(described_body.contains("AccessDeniedException"), "case {case}: {described_body}");
                     // The role allows the call: the refusal names the session policy, the
                     // one thing that withheld it, as AWS does.
                     assert!(described_body.contains("session policy"), "case {case}: the refusal does not name the session policy: {described_body}");
