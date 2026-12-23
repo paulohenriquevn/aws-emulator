@@ -568,3 +568,310 @@ fn a_grant_scoped_to_one_security_group_refuses_another() {
         })
     });
 }
+
+// ---------------------------------------------------------------------------
+// ECR conditions: the gate hands the evaluator the request's condition context
+// (`aws:RequestTag/`, `aws:TagKeys`, `aws:ResourceTag/`, `aws:PrincipalTag/`), so a
+// `Condition` decides an ECR call instead of being dropped, and a clause over a key the
+// gate does not model refuses rather than grants.
+// ---------------------------------------------------------------------------
+
+const TENANT_KEY: &str = "loopscale:tenant";
+const PROJECT_KEY: &str = "loopscale:project-id";
+
+/// One ECR call; answers the status and the body.
+async fn ecr(router: &MultiServiceRouter, access_key_id: &str, operation: &str, input: &Value) -> (u16, String) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("/")
+        .header("host", format!("api.ecr.{REGION}.amazonaws.com"))
+        .header("authorization", authorization(access_key_id, "ecr"))
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", format!("AmazonEC2ContainerRegistry_V20150921.{operation}"))
+        .body(Bytes::from(input.to_string()))
+        .expect("a well-formed request");
+    let response = router.dispatch(request).await;
+    (response.status().as_u16(), String::from_utf8_lossy(response.body()).into_owned())
+}
+
+fn ecr_tags(tags: &[(&str, &str)]) -> Value {
+    Value::Array(tags.iter().map(|(key, value)| json!({"Key": key, "Value": value})).collect())
+}
+
+fn repository_arn(name: &str) -> String {
+    format!("arn:aws:ecr:{REGION}:{}:repository/{name}", engine::emulator_account_id())
+}
+
+/// A repository the emulator's own credential creates, carrying `tags`.
+async fn seeded_repository(router: &MultiServiceRouter, name: &str, tags: &[(&str, &str)]) {
+    let (status, body) =
+        ecr(router, ADMINISTRATOR_KEY, "CreateRepository", &json!({"repositoryName": name, "tags": ecr_tags(tags)})).await;
+    assert_eq!(status, 200, "seeding {name}: {body}");
+}
+
+/// A role `name` with the inline policy `policy`, and the access key id of a session of it
+/// carrying the session tags `tags`.
+async fn tagged_session_of(router: &MultiServiceRouter, name: &str, policy: Value, tags: &[(&str, &str)]) -> String {
+    let trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": ["sts:AssumeRole", "sts:TagSession"]}]
+    });
+    let created = iam(router, "CreateRole", &[("RoleName", name), ("AssumeRolePolicyDocument", &trust.to_string())]).await;
+    iam(router, "PutRolePolicy", &[("RoleName", name), ("PolicyName", "inline"), ("PolicyDocument", &policy.to_string())]).await;
+    let role_arn = element(&created, "Arn");
+    let mut params: Vec<(String, String)> =
+        vec![("RoleArn".to_string(), role_arn), ("RoleSessionName".to_string(), "gate".to_string())];
+    for (at, (key, value)) in tags.iter().enumerate() {
+        params.push((format!("Tags.member.{}.Key", at + 1), key.to_string()));
+        params.push((format!("Tags.member.{}.Value", at + 1), value.to_string()));
+    }
+    let borrowed: Vec<(&str, &str)> = params.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    let (status, body) =
+        query(router, ADMINISTRATOR_KEY, "sts", &format!("sts.{REGION}.amazonaws.com"), "AssumeRole", "2011-06-15", &borrowed)
+            .await;
+    assert_eq!(status, 200, "AssumeRole: {body}");
+    element(&body, "AccessKeyId")
+}
+
+/// The policy a tenant session holds: it creates, tags and deletes repositories only under
+/// its own tenant's path, only with the two owner tags, only naming its own tenant, and
+/// deletes only a repository whose tenant tag is its own.
+fn tenant_session_policy() -> Value {
+    let own_path = format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/${{aws:PrincipalTag/{TENANT_KEY}}}/*");
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["ecr:CreateRepository", "ecr:TagResource"],
+                "Resource": own_path,
+                "Condition": {
+                    "StringEquals": {format!("aws:RequestTag/{TENANT_KEY}"): format!("${{aws:PrincipalTag/{TENANT_KEY}}}")},
+                    "Null": {format!("aws:RequestTag/{PROJECT_KEY}"): "false"},
+                    "ForAllValues:StringEquals": {"aws:TagKeys": [TENANT_KEY, PROJECT_KEY]}
+                }
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["ecr:DeleteRepository", "ecr:ListTagsForResource"],
+                "Resource": own_path,
+                "Condition": {
+                    "StringEquals": {format!("aws:ResourceTag/{TENANT_KEY}"): format!("${{aws:PrincipalTag/{TENANT_KEY}}}")}
+                }
+            }
+        ]
+    })
+}
+
+#[test]
+fn a_tenant_session_creates_a_repository_only_under_its_own_path_with_its_own_owner_tags() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let key = tagged_session_of(&router, "tenant-a-create", tenant_session_policy(), &[(TENANT_KEY, "tn-a")]).await;
+            let owner = [(TENANT_KEY, "tn-a"), (PROJECT_KEY, "proj-0001")];
+            let rows: &[(&str, &str, &[(&str, &str)], u16)] = &[
+                ("its own path with its own owner tags", "acme-tenants/tn-a/proj-0001/web", &owner, 200),
+                ("another tenant's path", "acme-tenants/tn-b/proj-0001/web", &owner, 403),
+                ("a tenant tag naming another tenant", "acme-tenants/tn-a/proj-0002/web", &[(TENANT_KEY, "tn-b"), (PROJECT_KEY, "proj-0002")], 403),
+                ("no project tag", "acme-tenants/tn-a/proj-0003/web", &[(TENANT_KEY, "tn-a")], 403),
+                ("a tag key beyond the owner tags", "acme-tenants/tn-a/proj-0004/web", &[(TENANT_KEY, "tn-a"), (PROJECT_KEY, "proj-0004"), ("cost-center", "x")], 403),
+                ("no tags at all", "acme-tenants/tn-a/proj-0005/web", &[], 403),
+            ];
+            for (case, name, tags, expected) in rows {
+                let (status, body) =
+                    ecr(&router, &key, "CreateRepository", &json!({"repositoryName": name, "tags": ecr_tags(tags)})).await;
+                assert_eq!(status, *expected, "case {case}: {body}");
+                if *expected == 403 {
+                    assert!(body.contains("AccessDenied"), "case {case}: {body}");
+                }
+            }
+        })
+    });
+}
+
+#[test]
+fn a_tenant_session_deletes_only_a_repository_whose_tenant_tag_is_its_own() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0001/web", &[(TENANT_KEY, "tn-a"), (PROJECT_KEY, "proj-0001")]).await;
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0002/web", &[(TENANT_KEY, "tn-b"), (PROJECT_KEY, "proj-0002")]).await;
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0003/web", &[]).await;
+            seeded_repository(&router, "acme-tenants/tn-b/proj-0004/web", &[(TENANT_KEY, "tn-b"), (PROJECT_KEY, "proj-0004")]).await;
+            let key = tagged_session_of(&router, "tenant-a-delete", tenant_session_policy(), &[(TENANT_KEY, "tn-a")]).await;
+            let rows: &[(&str, &str, u16)] = &[
+                ("its own path carrying another tenant's tag", "acme-tenants/tn-a/proj-0002/web", 403),
+                ("its own path carrying no tenant tag", "acme-tenants/tn-a/proj-0003/web", 403),
+                ("another tenant's repository", "acme-tenants/tn-b/proj-0004/web", 403),
+                ("its own repository", "acme-tenants/tn-a/proj-0001/web", 200),
+            ];
+            for (case, name, expected) in rows {
+                let (status, body) = ecr(&router, &key, "DeleteRepository", &json!({"repositoryName": name, "force": true})).await;
+                assert_eq!(status, *expected, "case {case}: {body}");
+                let (listed, listed_body) =
+                    ecr(&router, &key, "ListTagsForResource", &json!({"resourceArn": repository_arn(name)})).await;
+                let still_there = *expected == 403;
+                if still_there {
+                    assert_eq!(listed, 403, "case {case}: ListTagsForResource is bound to the same tag: {listed_body}");
+                    let (admin, admin_body) =
+                        ecr(&router, ADMINISTRATOR_KEY, "DescribeRepositories", &json!({"repositoryNames": [name]})).await;
+                    assert_eq!(admin, 200, "case {case}: the refused delete removed {name}: {admin_body}");
+                }
+            }
+        })
+    });
+}
+
+#[test]
+fn creating_a_repository_with_tags_also_needs_tag_resource() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let prefix = format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/*");
+            let create_only = tagged_session_of(&router, "create-only", allow_on(&["ecr:CreateRepository"], &[&prefix]), &[]).await;
+            let create_and_tag = tagged_session_of(
+                &router,
+                "create-and-tag",
+                allow_on(&["ecr:CreateRepository", "ecr:TagResource"], &[&prefix]),
+                &[],
+            )
+            .await;
+            let tags = ecr_tags(&[(TENANT_KEY, "tn-a")]);
+
+            let (untagged, untagged_body) =
+                ecr(&router, &create_only, "CreateRepository", &json!({"repositoryName": "acme-tenants/untagged"})).await;
+            let (tagged, tagged_body) =
+                ecr(&router, &create_only, "CreateRepository", &json!({"repositoryName": "acme-tenants/tagged", "tags": tags})).await;
+            let (granted, granted_body) = ecr(
+                &router,
+                &create_and_tag,
+                "CreateRepository",
+                &json!({"repositoryName": "acme-tenants/granted", "tags": tags}),
+            )
+            .await;
+
+            assert_eq!(untagged, 200, "{untagged_body}");
+            assert_eq!(tagged, 403, "a create with tags and no ecr:TagResource: {tagged_body}");
+            assert!(tagged_body.contains("AccessDenied"), "{tagged_body}");
+            assert_eq!(granted, 200, "{granted_body}");
+        })
+    });
+}
+
+#[test]
+fn a_string_like_request_tag_clause_decides_the_create() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{
+                    "Effect": "Allow",
+                    "Action": ["ecr:CreateRepository", "ecr:TagResource"],
+                    "Resource": "*",
+                    "Condition": {"StringLike": {format!("aws:RequestTag/{PROJECT_KEY}"): "proj-*"}}
+                }]
+            });
+            let key = tagged_session_of(&router, "project-like", policy, &[]).await;
+            let rows: &[(&str, &str, u16)] = &[("proj-0001", "matching", 200), ("team-0001", "not-matching", 403)];
+            for (project, name, expected) in rows {
+                let (status, body) = ecr(
+                    &router,
+                    &key,
+                    "CreateRepository",
+                    &json!({"repositoryName": format!("acme-tenants/{name}"), "tags": ecr_tags(&[(PROJECT_KEY, project)])}),
+                )
+                .await;
+                assert_eq!(status, *expected, "project tag {project}: {body}");
+            }
+        })
+    });
+}
+
+#[test]
+fn a_deny_with_a_condition_refuses_what_its_condition_holds_for() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/protected", &[("protected", "true")]).await;
+            seeded_repository(&router, "acme-tenants/disposable", &[("protected", "false")]).await;
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "ecr:*", "Resource": "*"},
+                    {
+                        "Effect": "Deny",
+                        "Action": "ecr:DeleteRepository",
+                        "Resource": "*",
+                        "Condition": {"StringEquals": {"aws:ResourceTag/protected": "true"}}
+                    }
+                ]
+            });
+            let key = tagged_session_of(&router, "protected-deny", policy, &[]).await;
+
+            let (protected, protected_body) =
+                ecr(&router, &key, "DeleteRepository", &json!({"repositoryName": "acme-tenants/protected"})).await;
+            let (disposable, disposable_body) =
+                ecr(&router, &key, "DeleteRepository", &json!({"repositoryName": "acme-tenants/disposable"})).await;
+
+            assert_eq!(protected, 403, "{protected_body}");
+            assert_eq!(disposable, 200, "{disposable_body}");
+        })
+    });
+}
+
+#[test]
+fn an_untag_is_decided_on_the_keys_it_removes() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/owned", &[(TENANT_KEY, "tn-a"), ("note", "x")]).await;
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "ecr:UntagResource", "Resource": "*"},
+                    {
+                        "Effect": "Deny",
+                        "Action": "ecr:UntagResource",
+                        "Resource": "*",
+                        "Condition": {"ForAnyValue:StringEquals": {"aws:TagKeys": [TENANT_KEY]}}
+                    }
+                ]
+            });
+            let key = tagged_session_of(&router, "untagger", policy, &[]).await;
+            let arn = repository_arn("acme-tenants/owned");
+
+            let (owner, owner_body) =
+                ecr(&router, &key, "UntagResource", &json!({"resourceArn": arn, "tagKeys": [TENANT_KEY]})).await;
+            let (note, note_body) = ecr(&router, &key, "UntagResource", &json!({"resourceArn": arn, "tagKeys": ["note"]})).await;
+
+            assert_eq!(owner, 403, "{owner_body}");
+            assert_eq!(note, 200, "{note_body}");
+        })
+    });
+}
+
+#[test]
+fn a_condition_over_a_key_the_gate_does_not_model_fails_closed() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            let unknown = json!({"StringEquals": {"aws:SourceVpc": "vpc-0001"}});
+            let conditioned_allow = json!({
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Action": "ecr:CreateRepository", "Resource": "*", "Condition": unknown}]
+            });
+            let conditioned_deny = json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "ecr:CreateRepository", "Resource": "*"},
+                    {"Effect": "Deny", "Action": "ecr:CreateRepository", "Resource": "*", "Condition": unknown}
+                ]
+            });
+            let allow_key = tagged_session_of(&router, "unknown-allow", conditioned_allow, &[]).await;
+            let deny_key = tagged_session_of(&router, "unknown-deny", conditioned_deny, &[]).await;
+
+            let (allowed, allowed_body) =
+                ecr(&router, &allow_key, "CreateRepository", &json!({"repositoryName": "acme-tenants/unknown-allow"})).await;
+            let (denied, denied_body) =
+                ecr(&router, &deny_key, "CreateRepository", &json!({"repositoryName": "acme-tenants/unknown-deny"})).await;
+
+            assert_eq!(allowed, 403, "an Allow whose condition cannot be decided grants nothing: {allowed_body}");
+            assert_eq!(denied, 403, "a Deny whose condition cannot be decided still refuses: {denied_body}");
+        })
+    });
+}
