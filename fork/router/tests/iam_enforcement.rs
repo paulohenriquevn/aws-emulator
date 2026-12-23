@@ -973,3 +973,72 @@ fn a_tenant_build_credential_pushes_and_reads_only_in_its_own_tenant_repositorie
 fn sha256_hex(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[test]
+fn a_registry_credential_minted_under_a_session_policy_reaches_only_what_the_session_policy_allows() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0001/web", &[(TENANT_KEY, "tn-a")]).await;
+            seeded_repository(&router, "acme-tenants/tn-b/proj-0002/web", &[(TENANT_KEY, "tn-b")]).await;
+            // The role reads every tenant's repositories; the session policy the minter passes
+            // caps one session to tenant A's, the way a cell's registry token minter scopes it.
+            let role_policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+                    {
+                        "Effect": "Allow",
+                        "Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:DescribeImages"],
+                        "Resource": format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/*")
+                    }
+                ]
+            });
+            let session_policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+                    {
+                        "Effect": "Allow",
+                        "Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:DescribeImages"],
+                        "Resource": format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/tn-a/*")
+                    }
+                ]
+            });
+            let key = scoped_session_of(&router, "cell-registry-token", role_policy, session_policy).await;
+            let credential = registry_credential(&router, &key).await;
+            let digest = format!("sha256:{}", sha256_hex(b"absent"));
+            let rows: &[(&str, &str, u16)] = &[
+                ("the repository the session policy allows", "acme-tenants/tn-a/proj-0001/web", 404),
+                ("a repository only the role allows", "acme-tenants/tn-b/proj-0002/web", 403),
+            ];
+            for (case, name, expected) in rows {
+                let (checked, checked_body) =
+                    registry(&router, "HEAD", &format!("/v2/{name}/blobs/{digest}"), &credential, b"").await;
+                assert_eq!(checked, *expected, "case {case}: blob check: {checked_body}");
+                let (described, described_body) =
+                    ecr(&router, &key, "DescribeImages", &json!({"repositoryName": name})).await;
+                let signed = if *expected == 403 { 403 } else { 200 };
+                assert_eq!(described, signed, "case {case}: DescribeImages: {described_body}");
+            }
+        })
+    });
+}
+
+/// A role `name` with the inline policy `policy`, and the access key id of a session of it
+/// scoped down by the inline session policy `session_policy`.
+async fn scoped_session_of(router: &MultiServiceRouter, name: &str, policy: Value, session_policy: Value) -> String {
+    let trust = json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "sts:AssumeRole"}]
+    });
+    let created = iam(router, "CreateRole", &[("RoleName", name), ("AssumeRolePolicyDocument", &trust.to_string())]).await;
+    iam(router, "PutRolePolicy", &[("RoleName", name), ("PolicyName", "inline"), ("PolicyDocument", &policy.to_string())]).await;
+    let role_arn = element(&created, "Arn");
+    let session_policy = session_policy.to_string();
+    let params = [("RoleArn", role_arn.as_str()), ("RoleSessionName", "scoped"), ("Policy", session_policy.as_str())];
+    let (status, body) =
+        query(router, ADMINISTRATOR_KEY, "sts", &format!("sts.{REGION}.amazonaws.com"), "AssumeRole", "2011-06-15", &params)
+            .await;
+    assert_eq!(status, 200, "AssumeRole: {body}");
+    element(&body, "AccessKeyId")
+}
