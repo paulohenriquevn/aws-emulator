@@ -32,6 +32,7 @@ hex = { workspace = true }
 # engine, which needs the owning service's state TYPE. See `src/state/owners.rs`.
 service-com-amazonaws-apigateway-backplanecontrolservice = { workspace = true }
 service-com-amazonaws-sqs-amazonsqs = { workspace = true }
+service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 = { workspace = true }
 service-com-amazonaws-ecs-amazonec2containerservicev20141113 = { workspace = true }
 service-com-amazonaws-elasticloadbalancingv2-elasticloadbalancing-v10 = { workspace = true }
 service-com-amazonaws-eventbridge-awsevents = { workspace = true }
