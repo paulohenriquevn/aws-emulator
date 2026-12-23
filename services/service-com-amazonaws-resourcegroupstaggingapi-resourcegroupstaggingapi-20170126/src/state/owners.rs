@@ -43,6 +43,7 @@ use std::time::SystemTime;
 // declared `{ workspace = true }` in this crate's `Cargo.toml`, so the path the
 // workspace resolves them at stays in one place.
 use service_com_amazonaws_apigateway_backplanecontrolservice as owner_apigateway;
+use service_com_amazonaws_ecr_amazonec2containerregistry_v20150921 as owner_ecr;
 use service_com_amazonaws_ecs_amazonec2containerservicev20141113 as owner_ecs;
 use service_com_amazonaws_elasticloadbalancingv2_elasticloadbalancing_v10 as owner_elb;
 use service_com_amazonaws_eventbridge_awsevents as owner_events;
@@ -234,6 +235,7 @@ pub fn visit<Eng: Send + Sync + 'static>(
     match arn.service.as_str() {
         "apigateway" => apigateway(engine, arn, change),
         "sqs" => sqs(engine, arn, change),
+        "ecr" => ecr(engine, arn, change),
         "ecs" => ecs(engine, arn, change),
         "elasticloadbalancing" => elasticloadbalancing(engine, arn, change),
         "events" => events(engine, arn, change),
@@ -277,6 +279,17 @@ pub fn tagged_resources<Eng: Send + Sync + 'static>(
         // projection reports are the ones of the serving Region.
         for queue in state.lock().queues_in(region) {
             record(queue.arn.clone(), queue.tags.clone());
+        }
+    }
+    if let Some(state) = owner_ecr::state::service_state(engine) {
+        // A repository is a REGIONAL resource: it belongs to the Region its ARN carries,
+        // so the repositories this projection reports are the ones of the serving Region.
+        for repo in state.lock().repositories.values() {
+            let in_region = ::service_common::arn::parse_of(&repo.arn, "ecr")
+                .is_some_and(|parsed| parsed.region == region);
+            if in_region {
+                record(repo.arn.clone(), ecr_tag_pairs(&repo.tags));
+            }
         }
     }
     if let Some(state) = owner_ecs::state::service_state(engine) {
@@ -901,6 +914,78 @@ fn kms<Eng: Send + Sync + 'static>(
     Resolution::Present {
         tags: Some(key.tags.clone()),
     }
+}
+
+/// The [`Tags`] of an Amazon ECR tag list, whose key and value are REQUIRED.
+fn ecr_tag_pairs(list: &[owner_ecr::ops::types::Tag]) -> Tags {
+    list.iter()
+        .map(|tag| (tag.key.clone(), tag.value.clone()))
+        .collect()
+}
+
+/// Amazon ECR: a repository, whose tags are the repository's own, the set that
+/// service's `TagResource`, `UntagResource` and `ListTagsForResource` read and write.
+/// A repository is the one resource that service tags. An ARN naming none it holds
+/// fails with that service's `RepositoryNotFoundException` and its own sentence.
+fn ecr<Eng: Send + Sync + 'static>(
+    engine: &Eng,
+    arn: &ParsedArn,
+    change: Option<&Change<'_>>,
+) -> Resolution {
+    let Some(state) = owner_ecr::state::service_state(engine) else {
+        return Resolution::Unowned;
+    };
+    let name = match owner_ecr::state::repository_name_from_arn(&arn.arn) {
+        Ok(name) => name,
+        Err(_) => {
+            return absent(
+                "InvalidParameterException",
+                format!(
+                    "resourceArn '{}' is not a valid Amazon ECR repository ARN; the only \
+                     supported resource is an Amazon ECR repository",
+                    arn.arn
+                ),
+            );
+        }
+    };
+    let mut state = state.lock();
+    // The store is keyed by name; an ARN of another Region names another repository,
+    // which this one is not.
+    let Some(repo) = state
+        .repositories
+        .get_mut(&name)
+        .filter(|repo| repo.arn == arn.arn)
+    else {
+        return absent(
+            "RepositoryNotFoundException",
+            owner_ecr::state::repository_not_found_message(&name),
+        );
+    };
+    let mut held = ecr_tag_pairs(&repo.tags);
+    if let Some(change) = change {
+        if let Err(would_hold) = change.apply(&mut held) {
+            return Resolution::TooManyTags(would_hold);
+        }
+        // In place, for the reason `option_tag_list!` gives: a key the change does not
+        // name keeps its position and the exact value that service stored for it.
+        match change {
+            Change::Upsert { tags: upserts, .. } => {
+                for (key, value) in upserts.iter() {
+                    match repo.tags.iter_mut().find(|tag| &tag.key == key) {
+                        Some(tag) => tag.value = value.clone(),
+                        None => repo.tags.push(owner_ecr::ops::types::Tag {
+                            key: key.clone(),
+                            value: value.clone(),
+                        }),
+                    }
+                }
+            }
+            Change::Remove(keys) => repo
+                .tags
+                .retain(|tag| !keys.iter().any(|removed| removed == &tag.key)),
+        }
+    }
+    Resolution::Present { tags: Some(held) }
 }
 
 /// AWS Secrets Manager: a secret, whose tags are the secret's own.
