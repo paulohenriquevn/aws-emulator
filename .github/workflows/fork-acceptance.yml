@@ -214,6 +214,9 @@ jobs:
       - name: An Application Load Balancer passes a WebSocket on to its target
         run: cargo test -p aws-emulator-fork-router --test alb_websocket
 
+      - name: The emulator refuses an ECR blob directory it cannot write
+        run: cargo test -p aws-emulator-fork-router --test ecr_blob_directory
+
   tls:
     name: tls
     # Proves the TLS test guards its fix: red with the fix removed, green with it. Both
@@ -357,6 +360,11 @@ jobs:
       # deletes images all day does not refuse every push with 413 (#68).
       - name: Deleting an image frees its blobs
         run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all deleted_image_blob_release
+
+      # Layer bytes live on disk, so the memory stays flat while the registry grows, and a
+      # new process starts over what an earlier one left (#68).
+      - name: The ECR registry keeps layer bytes on disk
+        run: cargo test -p service-com-amazonaws-ecr-amazonec2containerregistry-v20150921 --test all registry_blob_storage
 
       - name: The S3 object store ceilings come from the environment
         # The whole S3 suite: every write path reads the ceilings through the functions the

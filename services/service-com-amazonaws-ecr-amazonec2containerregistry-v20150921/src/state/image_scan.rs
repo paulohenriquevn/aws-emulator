@@ -110,12 +110,20 @@ pub(super) const MAX_RELEASE_FILE_BYTES: u64 = 64 * 1024;
 /// built by one tool lists `etc/os-release` and one built by another lists
 /// `./etc/os-release` for the same file.
 pub fn scan_layer_filesystem(blob: &[u8]) -> LayerFilesystem {
-    use ::std::io::Read;
+    scan_layer_reader(blob)
+}
+
+/// [`scan_layer_filesystem`] over a reader of the layer's bytes, so a layer kept in a file
+/// (`state::blob_store`) is scanned without reading all of it into memory.
+pub fn scan_layer_reader(blob: impl ::std::io::Read) -> LayerFilesystem {
+    use ::std::io::{BufRead, Read};
 
     let mut found = LayerFilesystem::default();
+    let mut blob = ::std::io::BufReader::new(blob);
+    let gzip = blob.fill_buf().map(|head| head.starts_with(&[0x1f, 0x8b])).unwrap_or(false);
     // The decompressed stream is read through a bound, so a layer whose compressed bytes
     // expand without limit costs this call a bounded amount of work.
-    let decompressed: Box<dyn Read> = if blob.starts_with(&[0x1f, 0x8b]) {
+    let decompressed: Box<dyn Read + '_> = if gzip {
         Box::new(::flate2::read::GzDecoder::new(blob))
     } else {
         Box::new(blob)

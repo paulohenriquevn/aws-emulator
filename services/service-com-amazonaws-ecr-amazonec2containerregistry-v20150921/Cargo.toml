@@ -16,9 +16,12 @@ emulator-server = { workspace = true }
 emulator-telemetry = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types = { workspace = true }
-tokio = { workspace = true }
+# `fs`: a layer download reads its blob file as the client takes it (`state::blob_store`).
+tokio = { workspace = true, features = ["fs"] }
 bytes = { workspace = true }
 http = { workspace = true }
+# The body trait a streamed layer download implements (`state::blob_store::BlobBody`).
+http-body = "1"
 serde_json = { workspace = true }
 tracing = { workspace = true }
 # The content digest of an image manifest (`sha256:<hex>`) and its hex rendering.
