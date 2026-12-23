@@ -1021,6 +1021,11 @@ fn a_registry_credential_minted_under_a_session_policy_reaches_only_what_the_ses
                     ecr(&router, &key, "DescribeImages", &json!({"repositoryName": name})).await;
                 let signed = if *expected == 403 { 403 } else { 200 };
                 assert_eq!(described, signed, "case {case}: DescribeImages: {described_body}");
+                if signed == 403 {
+                    // The role allows the call: the refusal names the session policy, the
+                    // one thing that withheld it, as AWS does.
+                    assert!(described_body.contains("session policy"), "case {case}: the refusal does not name the session policy: {described_body}");
+                }
             }
         })
     });
