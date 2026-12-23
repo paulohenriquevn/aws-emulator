@@ -875,3 +875,101 @@ fn a_condition_over_a_key_the_gate_does_not_model_fails_closed() {
         })
     });
 }
+
+/// The policy a tenant's build credential is minted under: the registry token, and push and
+/// pull only in repositories of its own tenant's path that carry its own tenant tag.
+fn tenant_push_policy() -> Value {
+    let own_path = format!("arn:aws:ecr:{REGION}:*:repository/acme-tenants/${{aws:PrincipalTag/{TENANT_KEY}}}/*");
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage",
+                    "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage",
+                    "ecr:DescribeImages"
+                ],
+                "Resource": own_path,
+                "Condition": {
+                    "StringEquals": {format!("aws:ResourceTag/{TENANT_KEY}"): format!("${{aws:PrincipalTag/{TENANT_KEY}}}")}
+                }
+            }
+        ]
+    })
+}
+
+/// One registry (`/v2/`) request with the `docker login` credential `credential`; answers the
+/// status and the body.
+async fn registry(router: &MultiServiceRouter, method: &str, path: &str, credential: &str, body: &[u8]) -> (u16, String) {
+    let request = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("{}.dkr.ecr.{REGION}.amazonaws.com", engine::emulator_account_id()))
+        .header("authorization", credential)
+        .header("content-type", "application/octet-stream")
+        .body(Bytes::copy_from_slice(body))
+        .expect("a well-formed request");
+    let response = router.dispatch(request).await;
+    (response.status().as_u16(), String::from_utf8_lossy(response.body()).into_owned())
+}
+
+/// The `docker login` credential `GetAuthorizationToken` issues to the session `access_key_id`.
+async fn registry_credential(router: &MultiServiceRouter, access_key_id: &str) -> String {
+    let (status, body) = ecr(router, access_key_id, "GetAuthorizationToken", &json!({})).await;
+    assert_eq!(status, 200, "GetAuthorizationToken: {body}");
+    let token = parsed(&body)["authorizationData"][0]["authorizationToken"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no token in {body}"))
+        .to_string();
+    format!("Basic {token}")
+}
+
+#[test]
+fn a_tenant_build_credential_pushes_and_reads_only_in_its_own_tenant_repositories() {
+    on_enforcing_router(|router| {
+        Box::pin(async move {
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0001/web", &[(TENANT_KEY, "tn-a"), (PROJECT_KEY, "proj-0001")]).await;
+            seeded_repository(&router, "acme-tenants/tn-a/proj-0002/web", &[(TENANT_KEY, "tn-b"), (PROJECT_KEY, "proj-0002")]).await;
+            seeded_repository(&router, "acme-tenants/tn-b/proj-0003/web", &[(TENANT_KEY, "tn-b"), (PROJECT_KEY, "proj-0003")]).await;
+            let key = tagged_session_of(&router, "tenant-a-build", tenant_push_policy(), &[(TENANT_KEY, "tn-a")]).await;
+            let credential = registry_credential(&router, &key).await;
+            let layer = b"tenant-a layer";
+            let digest = format!("sha256:{}", sha256_hex(layer));
+            let rows: &[(&str, &str, u16)] = &[
+                ("its own repository", "acme-tenants/tn-a/proj-0001/web", 201),
+                ("its own path carrying another tenant's tag", "acme-tenants/tn-a/proj-0002/web", 403),
+                ("another tenant's repository", "acme-tenants/tn-b/proj-0003/web", 403),
+            ];
+            for (case, name, expected) in rows {
+                let (pushed, pushed_body) = registry(
+                    &router,
+                    "POST",
+                    &format!("/v2/{name}/blobs/uploads/?digest={}", digest.replace(':', "%3A")),
+                    &credential,
+                    layer,
+                )
+                .await;
+                assert_eq!(pushed, *expected, "case {case}: blob push: {pushed_body}");
+                let (checked, checked_body) =
+                    registry(&router, "HEAD", &format!("/v2/{name}/blobs/{digest}"), &credential, b"").await;
+                let (described, described_body) =
+                    ecr(&router, &key, "DescribeImages", &json!({"repositoryName": name})).await;
+                if *expected == 403 {
+                    assert!(pushed_body.contains("DENIED"), "case {case}: {pushed_body}");
+                    assert_eq!(checked, 403, "case {case}: blob check: {checked_body}");
+                    assert_eq!(described, 403, "case {case}: DescribeImages: {described_body}");
+                } else {
+                    assert_eq!(checked, 200, "case {case}: blob check: {checked_body}");
+                    assert_eq!(described, 200, "case {case}: DescribeImages: {described_body}");
+                }
+            }
+        })
+    });
+}
+
+/// The lowercase hex SHA-256 of `bytes`, which a blob digest names.
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
