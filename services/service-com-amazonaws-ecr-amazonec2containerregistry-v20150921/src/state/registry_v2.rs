@@ -69,6 +69,18 @@ pub struct RegistryCredential {
     /// what the pull time update exclusion list is keyed by, so a pull made with this
     /// credential is excluded exactly when that principal is.
     pub principal_arn: String,
+    /// The Region the token was issued in, which is the Region the repository ARNs a request
+    /// made with it is decided on: the registry endpoint a client reaches may be a bare
+    /// address naming no Region.
+    pub region: String,
+    /// The session tags of the role session the token was issued to, fixed at issue: they
+    /// are the `aws:PrincipalTag/` values every request made with it is decided against, so
+    /// a holder of the token cannot change them. `None` for a principal that is no session.
+    pub session_tags: Option<Vec<(String, String)>>,
+    /// The session policies that session was minted with, which cap every request made with
+    /// the token as they cap a signed call; read again at each request, so a managed session
+    /// policy's version in force then is the one applied.
+    pub session_policies: ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state::SessionPolicies,
 }
 
 impl RegistryCredential {
@@ -100,6 +112,30 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
         expires_at: SystemTime,
         principal_arn: &str,
     ) {
+        self.record_registry_credential_of_session(
+            password,
+            issued_at,
+            expires_at,
+            principal_arn,
+            crate::state::DEFAULT_REGION,
+            None,
+            Default::default(),
+        );
+    }
+
+    /// [`Self::record_registry_credential`] for a token issued in `region` to a principal
+    /// carrying the session tags `session_tags`, which every request made with it is
+    /// decided against.
+    pub fn record_registry_credential_of_session(
+        &mut self,
+        password: &str,
+        issued_at: SystemTime,
+        expires_at: SystemTime,
+        principal_arn: &str,
+        region: &str,
+        session_tags: Option<Vec<(String, String)>>,
+        session_policies: ::service_com_amazonaws_sts_awssecuritytokenservicev20110615::state::SessionPolicies,
+    ) {
         self.reclaim_expired_registry_credentials(issued_at);
         while self.registry_credentials.len() >= MAX_REGISTRY_CREDENTIALS {
             let Some(oldest) = self
@@ -118,6 +154,9 @@ impl ComAmazonawsEcrAmazonec2containerregistryV20150921State {
                 issued_at,
                 expires_at,
                 principal_arn: principal_arn.to_string(),
+                region: region.to_string(),
+                session_tags,
+                session_policies,
             },
         );
     }

@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Changed
+
+- `EMULATOR_IAM_ENFORCE=on`: an ECR call on a named repository is decided with the `Condition` of every statement. The gate passes the evaluator the request tags (`aws:RequestTag/<key>`, `aws:TagKeys`), the repository's own tags (`aws:ResourceTag/<key>`) and the principal's tags (`aws:PrincipalTag/<key>`: an IAM user's tags, or a role's tags with the session's tags laid over them). The repository's tags are also published under ECR's own spelling, `ecr:ResourceTag/<key>`. A `Deny` with a `Condition` now refuses when its condition holds. A clause over any other key, or under an operator the evaluator does not implement, grants nothing and still refuses. A `CreateRepository` carrying tags also needs `ecr:TagResource` on the repository, as on AWS. Calls of other services keep the reading they had (#79)
+- ECR decides its image and layer operations (`DescribeImages`, `BatchGetImage`, `PutImage` and the layer calls) with the same condition context, built in one place that the IAM gate also reads. It also caps them with the session policies a role session was minted with, so a session scoped down by `Policy` or `PolicyArns` reaches only what that policy allows (#79)
+
+### Security
+
+- The registry plane (`docker push` and `docker pull` over `/v2/`) now authorizes every request as the ECR action it stands for: a blob `HEAD` as `ecr:BatchCheckLayerAvailability`, a blob `GET` as `ecr:GetDownloadUrlForLayer`, a manifest read as `ecr:BatchGetImage`, an upload as `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart` and `ecr:CompleteLayerUpload`, and a manifest `PUT` as `ecr:PutImage`. The decision is made for the principal the token was issued to, with the session tags and session policies that principal carried when `GetAuthorizationToken` issued it, so a holder of the token cannot change them. A refused request gets `403 DENIED`. Before, any unexpired token could read and write every repository (#79)
+
 ## [0.5.4] - 2026-12-23
 
 ### Added
