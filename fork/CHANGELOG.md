@@ -9,11 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- `eks-provisioner --zone-docker-hosts <file>` runs the node containers of the Availability Zones the file names on other machines' Docker engines (`ssh://` or `tcp://`), one machine per zone, with that machine's VPC network made by the provisioner at the zone's own gateway and address block. The machines join the bridges themselves at layer 2, so the instances keep their EC2 addresses and reach the emulator and the control planes on this host. When a cluster is deleted, its node containers on those engines are removed too, and a volume attached to one of their instances is refused, since volumes are this host's loop devices (#85)
+- `eks-provisioner --zone-docker-hosts <file>` runs the node containers of the Availability Zones the file names on other machines' Docker engines (`ssh://` or `tcp://`), one machine per zone, with that machine's VPC network made by the provisioner at the zone's own gateway and address block. The machines join the bridges themselves at layer 2, so the instances keep their EC2 addresses and reach the emulator and the control planes on this host. Every pass removes the remote node containers of clusters that are gone, a command on a remote engine gives up after five minutes, and an engine that does not answer leaves its zone alone while the other zones go on. A volume attached to one of their instances is refused and keeps its data, since volumes are this host's loop devices (#85)
 - `eks-provisioner --vpc-network-mtu <n>` creates every VPC network with that MTU and refuses an existing one with another. It is required with `--zone-docker-hosts`, since the tunnel between the hosts carries less than 1500 bytes (#85)
 
 ### Changed
 
+- A node container whose `kubeadm join` never finished (no `/etc/kubernetes/kubelet.conf`) is removed and joined again on the next pass, instead of being kept as a node (#85)
 - A node's image credential provider reaches the provisioner at the gateway of the control plane's network rather than the node's own, which is the same address for a node on this host and the right one for a node of a remote zone (#85)
 
 ## [0.5.5] - 2026-12-23

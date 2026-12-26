@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"strings"
@@ -102,6 +104,8 @@ func TestARemoteZoneMustNotTakeAnAddressOfTheVpcOrOfAnInstance(t *testing.T) {
 		"the VPC's own gateway":          {Gateway: netip.MustParseAddr("10.40.0.1"), IPRange: fits.IPRange},
 		"an address EC2 hands out":       {Gateway: netip.MustParseAddr("10.40.0.10"), IPRange: fits.IPRange},
 		"a gateway outside the VPC":      {Gateway: netip.MustParseAddr("10.41.0.3"), IPRange: fits.IPRange},
+		"the VPC's network address":      {Gateway: netip.MustParseAddr("10.40.0.0"), IPRange: fits.IPRange},
+		"an address of the local block":  {Gateway: netip.MustParseAddr("10.40.255.230"), IPRange: fits.IPRange},
 		"the local engine's block":       {Gateway: fits.Gateway, IPRange: netip.MustParsePrefix("10.40.255.224/28")},
 		"a block inside a subnet":        {Gateway: fits.Gateway, IPRange: netip.MustParsePrefix("10.40.128.0/27")},
 		"a block outside the VPC":        {Gateway: fits.Gateway, IPRange: netip.MustParsePrefix("10.41.255.192/27")},
@@ -196,48 +200,112 @@ func TestARemoteNetworkWithAnotherGatewayIsRefused(t *testing.T) {
 	}
 }
 
-func TestTheNodesOfAClusterAreListedOnEveryEngine(t *testing.T) {
+func TestTheNodesOfAClusterAreListedOnEveryEngineThatAnswers(t *testing.T) {
 	p := &provisioner{zones: mustZones(t, remoteZones), pullsConfigured: map[string]bool{}}
-	calls := fakeDocker(t, func(args []string) (string, error) {
+	fakeDocker(t, func(args []string) (string, error) {
 		if args[0] == "--host" {
-			if args[2] == "ps" {
-				return "i-3 kind-a-i-3", nil
-			}
-			return "", nil
+			return "i-3 kind-a-i-3", nil
 		}
 		return "i-1 kind-a-i-1\ni-2 kind-a-i-2", nil
 	})
-	nodes, err := p.nodeContainers(context.Background(), "kind-a", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(nodes) != 3 || nodes["i-1"].engine.remote() || !nodes["i-3"].engine.remote() || nodes["i-3"].name != "kind-a-i-3" {
-		t.Fatalf("the nodes are %+v", nodes)
+	nodes, unreachable := p.nodeContainers(context.Background(), "kind-a", true)
+	if len(unreachable) != 0 || len(nodes) != 3 || nodes["i-1"].engine.remote() || !nodes["i-3"].engine.remote() || nodes["i-3"].name != "kind-a-i-3" {
+		t.Fatalf("the nodes are %+v, unreachable %v", nodes, unreachable)
 	}
 
-	*calls = nil
-	if err := p.removeRemoteNodes(context.Background(), "kind-a"); err != nil {
+	fakeDocker(t, func(args []string) (string, error) {
+		if args[0] == "--host" {
+			return "", errors.New("ssh: connect to host 10.78.0.2: Connection timed out")
+		}
+		return "i-1 kind-a-i-1", nil
+	})
+	nodes, unreachable = p.nodeContainers(context.Background(), "kind-a", true)
+	if len(nodes) != 1 || nodes["i-1"].name != "kind-a-i-1" {
+		t.Errorf("with the remote engine down the local nodes are %+v", nodes)
+	}
+	if _, down := unreachable[dockerEngine{host: "ssh://provisioner@10.78.0.2"}]; !down || len(unreachable) != 1 {
+		t.Errorf("unreachable is %v", unreachable)
+	}
+}
+
+func TestARemoteNodeIsRemovedOnlyWhenItsClusterIsGone(t *testing.T) {
+	p := &provisioner{zones: mustZones(t, remoteZones), pullsConfigured: map[string]bool{"eks-us-east-1-gone-i-4": true}, log: slog.New(slog.DiscardHandler)}
+	calls := fakeDocker(t, func(args []string) (string, error) {
+		if args[0] != "--host" {
+			t.Errorf("the sweep ran on the local engine: %v", args)
+		}
+		if args[2] == "ps" {
+			return "eks-us-east-1-live eks-us-east-1-live-i-3\neks-us-east-1-gone eks-us-east-1-gone-i-4\neks-eu-west-1-other eks-eu-west-1-other-i-5", nil
+		}
+		return "", nil
+	})
+	if err := p.sweepRemoteNodes(context.Background(), "us-east-1", []string{"eks-us-east-1-live"}); err != nil {
 		t.Fatal(err)
 	}
 	var removed []string
 	for _, call := range *calls {
 		if slices.Contains(call, "rm") {
-			if call[0] != "--host" {
-				t.Errorf("a local node was removed, which kind delete does: %v", call)
-			}
 			removed = append(removed, call[len(call)-1])
 		}
 	}
-	if !slices.Equal(removed, []string{"kind-a-i-3"}) {
+	if !slices.Equal(removed, []string{"eks-us-east-1-gone-i-4"}) {
 		t.Errorf("removed %v", removed)
+	}
+	if p.pullsConfigured["eks-us-east-1-gone-i-4"] {
+		t.Error("the removed node is still counted as configured")
+	}
+}
+
+func TestANodeContainerIsJoinedOnlyWhenTheKubeletHasItsKubeconfig(t *testing.T) {
+	node := nodeContainer{name: "kind-a-i-3", engine: dockerEngine{host: "ssh://h"}}
+	for name, c := range map[string]struct {
+		running, file string
+		want          bool
+	}{
+		"stopped":           {"false", "joined", false},
+		"join not finished": {"true", "missing", false},
+		"joined":            {"true", "joined", true},
+	} {
+		fakeDocker(t, func(args []string) (string, error) {
+			if slices.Contains(args, "inspect") {
+				return c.running, nil
+			}
+			return c.file, nil
+		})
+		joined, err := nodeJoined(context.Background(), node)
+		if err != nil || joined != c.want {
+			t.Errorf("%s: joined %v, err %v", name, joined, err)
+		}
+	}
+}
+
+func TestANetworkIsAdoptedEvenWhenTheSubnetsLeaveNoBlockFree(t *testing.T) {
+	cidr := netip.MustParsePrefix("10.0.0.0/16")
+	covering := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/17"), netip.MustParsePrefix("10.0.128.0/17")}
+	fakeDocker(t, func(args []string) (string, error) {
+		switch {
+		case args[1] == "ls":
+			return "kind", nil
+		case strings.Contains(args[4], ".Subnet"):
+			return "10.0.0.0/16 ", nil
+		}
+		return "10.0.0.1 <no value>", nil
+	})
+	if name, err := vpcNetwork(context.Background(), "vpc-1", cidr, covering, 0); err != nil || name != "kind" {
+		t.Errorf("got %q, %v", name, err)
 	}
 }
 
 func TestAVolumeAttachedToANodeOfARemoteZoneIsRefused(t *testing.T) {
 	remote := map[string]dockerEngine{"i-3": {host: "ssh://h"}}
 	attached := ec2types.Volume{VolumeId: aws.String("vol-1"), Attachments: []ec2types.VolumeAttachment{{InstanceId: aws.String("i-3"), DeleteOnTermination: aws.Bool(false)}}}
-	if err := refuseRemoteAttachment(attached, remote); err == nil || !strings.Contains(err.Error(), "vol-1") {
+	read, err := regionVolume(attached, map[string]string{"i-1": "kind-a-i-1"}, remote)
+	if err == nil || !strings.Contains(err.Error(), "vol-1") {
 		t.Errorf("got %v", err)
+	}
+	// Still in the Region's list, so its data is kept, with no node to put a device on.
+	if read.ID != "vol-1" || read.Node != "" {
+		t.Errorf("the refused volume reads %+v", read)
 	}
 	root := ec2types.Volume{VolumeId: aws.String("vol-2"), Attachments: []ec2types.VolumeAttachment{{InstanceId: aws.String("i-3"), DeleteOnTermination: aws.Bool(true)}}}
 	if err := refuseRemoteAttachment(root, remote); err != nil {

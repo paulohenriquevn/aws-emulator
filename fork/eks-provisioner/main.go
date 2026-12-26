@@ -229,6 +229,15 @@ func (p *provisioner) reconcileRegion(ctx context.Context, region string) error 
 		}
 		p.attempt(ctx, region, name, func() error { return p.teardown(ctx, region, name) })
 	}
+	if len(p.zones) > 0 {
+		remaining, err := p.kind.List()
+		if err != nil {
+			return fmt.Errorf("listing kind clusters: %w", err)
+		}
+		if err := p.sweepRemoteNodes(ctx, region, remaining); err != nil {
+			p.log.Error("sweeping remote nodes", "region", region, "error", err)
+		}
+	}
 	// Last, so the loop devices of a node or a cluster removed above are released in this pass.
 	return p.reconcileRegionVolumes(ctx, region)
 }
@@ -272,9 +281,6 @@ func (p *provisioner) teardown(ctx context.Context, region, name string) error {
 		if strings.HasPrefix(container, kindName(region, name)+"-") {
 			delete(p.pullsConfigured, container)
 		}
-	}
-	if err := p.removeRemoteNodes(ctx, kindName(region, name)); err != nil {
-		return err
 	}
 	if err := p.kind.Delete(kindName(region, name), filepath.Join(p.clusterDir(region, name), "kubeconfig")); err != nil {
 		return fmt.Errorf("kind delete cluster %s: %w", kindName(region, name), err)

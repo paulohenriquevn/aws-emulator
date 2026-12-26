@@ -383,8 +383,14 @@ reaches the emulator, the API servers and the webhook at the VPC's gateway on th
 tunnel carries less than 1500 bytes, so `--vpc-network-mtu` is required with remote zones: it
 is the MTU every VPC network is created with, here and there, and a network that already
 exists with another MTU is refused. A volume attached to an instance of a remote zone is
-refused too, since EBS volumes are loop devices of this host. When a cluster is gone, its
-remote node containers are removed with it.
+refused too, since EBS volumes are loop devices of this host; it stays in the Region's list
+with its data. Every pass sweeps the remote engines for node containers whose kind cluster is
+gone, so a cluster deleted while an engine was down loses its remote nodes when the engine is
+back. A command on a remote engine gives up after five minutes, and an engine that does not
+answer leaves its zone alone (no node started elsewhere, none removed) while the other zones
+go on. A node container whose join never finished is removed and joined again. Drain a zone
+before taking it out of the file or giving it another `docker_host`: the provisioner lists only
+the engines the file names, so nodes left on the old one are not seen.
 
 ## IAM on every service
 

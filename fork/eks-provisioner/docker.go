@@ -34,9 +34,23 @@ func docker(ctx context.Context, args ...string) (string, error) {
 	return dockerOn(ctx, dockerEngine{}, args...)
 }
 
+// remoteCommandTimeout bounds a command on a remote engine, so a tunnel that drops packets
+// without closing the connection cannot hold the reconcile loop. kubeadm join, the longest,
+// takes under two minutes.
+const remoteCommandTimeout = 5 * time.Minute
+
 // dockerOn runs the Docker CLI on engine.
 func dockerOn(ctx context.Context, engine dockerEngine, args ...string) (string, error) {
+	ctx, cancel := engine.deadline(ctx)
+	defer cancel()
 	return runDocker(ctx, "", false, engine.command(args))
+}
+
+func (e dockerEngine) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	if !e.remote() {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, remoteCommandTimeout)
 }
 
 // dockerWithInput runs the Docker CLI on the local engine with input on its standard input.
@@ -45,6 +59,8 @@ func dockerWithInput(ctx context.Context, input string, args ...string) error {
 }
 
 func dockerOnWithInput(ctx context.Context, engine dockerEngine, input string, args ...string) error {
+	ctx, cancel := engine.deadline(ctx)
+	defer cancel()
 	_, err := runDocker(ctx, input, true, engine.command(args))
 	return err
 }
@@ -63,9 +79,14 @@ const mtuOption = "com.docker.network.driver.mtu"
 // nodes on a bridge that reaches another host through a tunnel lose every packet larger
 // than the tunnel carries.
 func vpcNetwork(ctx context.Context, vpcID string, cidr netip.Prefix, subnets []netip.Prefix, mtu int) (string, error) {
-	ipRange, err := dockerAddressRange(cidr, subnets)
-	if err != nil {
-		return "", fmt.Errorf("VPC %s: %w", vpcID, err)
+	// Only a network the provisioner creates needs the block: an adopted one keeps its own,
+	// even under subnets that cover the whole CIDR (fork/kubernetes/run.sh makes one so).
+	ipRange := func() (netip.Prefix, error) {
+		block, err := dockerAddressRange(cidr, subnets)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("VPC %s: %w", vpcID, err)
+		}
+		return block, nil
 	}
 	return ensureVPCNetwork(ctx, dockerEngine{}, vpcID, cidr, gatewayOf(cidr), ipRange, mtu)
 }
@@ -73,10 +94,10 @@ func vpcNetwork(ctx context.Context, vpcID string, cidr netip.Prefix, subnets []
 // remoteVPCNetwork makes sure the VPC's network stands on the engine of a remote zone, with
 // the zone's own gateway and block, and the MTU of the local one.
 func remoteVPCNetwork(ctx context.Context, engine dockerEngine, vpcID string, cidr netip.Prefix, host zoneHost, mtu int) (string, error) {
-	return ensureVPCNetwork(ctx, engine, vpcID, cidr, host.Gateway, host.IPRange, mtu)
+	return ensureVPCNetwork(ctx, engine, vpcID, cidr, host.Gateway, func() (netip.Prefix, error) { return host.IPRange, nil }, mtu)
 }
 
-func ensureVPCNetwork(ctx context.Context, engine dockerEngine, vpcID string, cidr netip.Prefix, gateway netip.Addr, ipRange netip.Prefix, mtu int) (string, error) {
+func ensureVPCNetwork(ctx context.Context, engine dockerEngine, vpcID string, cidr netip.Prefix, gateway netip.Addr, ipRange func() (netip.Prefix, error), mtu int) (string, error) {
 	names, err := dockerOn(ctx, engine, "network", "ls", "--format", "{{.Name}}")
 	if err != nil {
 		return "", err
@@ -101,13 +122,17 @@ func ensureVPCNetwork(ctx context.Context, engine dockerEngine, vpcID string, ci
 			return "", fmt.Errorf("network %s on %s has gateway %q for VPC %s, not %s", name, engine, gotGateway, vpcID, gateway)
 		}
 		if mtu != 0 && strings.TrimSpace(gotMTU) != strconv.Itoa(mtu) {
-			return "", fmt.Errorf("network %s on %s has MTU %q for VPC %s, not %d; it was created before --vpc-network-mtu, so remove it and let the VPC's clusters be created again", name, engine, strings.TrimSpace(gotMTU), vpcID, mtu)
+			return "", fmt.Errorf("network %s on %s has MTU %q for VPC %s, not %d: Docker cannot change the MTU of a network, so it must be created again with it (the provisioner creates it with the VPC's first cluster; a network made beforehand must carry the option)", name, engine, strings.TrimSpace(gotMTU), vpcID, mtu)
 		}
 		return name, nil
 	}
+	block, err := ipRange()
+	if err != nil {
+		return "", err
+	}
 	name := vpcNetworkName(vpcID, cidr)
 	args := []string{"network", "create", name, "--driver", "bridge",
-		"--subnet", cidr.Masked().String(), "--ip-range", ipRange.String(), "--gateway", gateway.String(),
+		"--subnet", cidr.Masked().String(), "--ip-range", block.String(), "--gateway", gateway.String(),
 		"--label", "aws-emulator.vpc-id=" + vpcID,
 		"-o", "com.docker.network.bridge.enable_ip_masquerade=true"}
 	if mtu != 0 {

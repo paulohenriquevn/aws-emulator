@@ -145,6 +145,12 @@ func (h zoneHost) checkFits(zone string, cidr netip.Prefix, localRange netip.Pre
 	if h.Gateway == gatewayOf(cidr) {
 		return fmt.Errorf("zone %s: gateway %s is the VPC's own gateway, which this host holds", zone, h.Gateway)
 	}
+	if h.Gateway == cidr.Masked().Addr() {
+		return fmt.Errorf("zone %s: gateway %s is the VPC's network address", zone, h.Gateway)
+	}
+	if localRange.Contains(h.Gateway) || h.IPRange.Contains(h.Gateway) {
+		return fmt.Errorf("zone %s: gateway %s is inside a block Docker hands out to containers", zone, h.Gateway)
+	}
 	if !cidr.Contains(h.IPRange.Addr()) || h.IPRange.Bits() < cidr.Bits() {
 		return fmt.Errorf("zone %s: ip_range %s is outside VPC CIDR %s", zone, h.IPRange, cidr)
 	}
