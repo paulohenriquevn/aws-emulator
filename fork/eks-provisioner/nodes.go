@@ -3,10 +3,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -116,24 +114,24 @@ func (p *provisioner) reconcileNodes(ctx context.Context, region, name string) e
 	if err != nil {
 		return err
 	}
-	kind := kindName(region, name)
-	listed, err := docker(ctx, "ps", "-a", "--filter", "label=io.x-k8s.kind.cluster="+kind, "--filter", "label="+instanceLabel,
-		"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
+	containers, err := p.nodeContainers(ctx, kindName(region, name), true)
 	if err != nil {
 		return err
-	}
-	containers := map[string]string{}
-	for _, line := range strings.Split(listed, "\n") {
-		if id, container, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
-			containers[id] = container
-		}
 	}
 	wanted := map[string]bool{}
 	var failures []string
 	for _, instance := range instances {
 		wanted[instance.ID] = true
-		if container, ok := containers[instance.ID]; ok {
-			if err := p.ensureImagePulls(ctx, region, name, container); err != nil {
+		engine := p.zones.engineFor(instance.Zone)
+		if node, ok := containers[instance.ID]; ok {
+			if node.engine != engine {
+				// The zone moved to another machine: the instance starts over there.
+				if err := p.removeNode(ctx, region, name, node); err != nil {
+					failures = append(failures, err.Error())
+				}
+				continue
+			}
+			if err := p.ensureImagePulls(ctx, region, name, node); err != nil {
 				failures = append(failures, err.Error())
 			}
 			continue
@@ -142,11 +140,11 @@ func (p *provisioner) reconcileNodes(ctx context.Context, region, name string) e
 			failures = append(failures, err.Error())
 		}
 	}
-	for id, container := range containers {
+	for id, node := range containers {
 		if wanted[id] {
 			continue
 		}
-		if err := p.removeNode(ctx, region, name, container); err != nil {
+		if err := p.removeNode(ctx, region, name, node); err != nil {
 			failures = append(failures, err.Error())
 		}
 	}
@@ -193,8 +191,39 @@ func (p *provisioner) nodegroupInstances(ctx context.Context, region, name strin
 	return instances, nil
 }
 
+// nodeContainer is a node container and the engine it runs on.
+type nodeContainer struct {
+	name   string
+	engine dockerEngine
+}
+
+// nodeContainers lists the node containers of a kind cluster on every engine, by the
+// instance they are. all includes the stopped ones.
+func (p *provisioner) nodeContainers(ctx context.Context, kind string, all bool) (map[string]nodeContainer, error) {
+	containers := map[string]nodeContainer{}
+	for _, engine := range p.zones.engines() {
+		args := []string{"ps"}
+		if all {
+			args = append(args, "-a")
+		}
+		args = append(args, "--filter", "label=io.x-k8s.kind.cluster="+kind, "--filter", "label="+instanceLabel,
+			"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
+		listed, err := dockerOn(ctx, engine, args...)
+		if err != nil {
+			return nil, fmt.Errorf("listing the nodes of %s on %s: %w", kind, engine, err)
+		}
+		for _, line := range strings.Split(listed, "\n") {
+			if id, container, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+				containers[id] = nodeContainer{name: container, engine: engine}
+			}
+		}
+	}
+	return containers, nil
+}
+
 // joinInstance runs a kind node container as the instance, at the instance's address on
-// the VPC's network, and joins it to the cluster with a bootstrap token.
+// the VPC's network, on the engine of the instance's zone, and joins it to the cluster with
+// a bootstrap token.
 func (p *provisioner) joinInstance(ctx context.Context, region, name string, instance nodeInstance) error {
 	kind := kindName(region, name)
 	controlPlane := kind + "-control-plane"
@@ -202,7 +231,16 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 	if err != nil {
 		return err
 	}
-	network, err := docker(ctx, "inspect", "-f", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}", controlPlane)
+	networks, err := docker(ctx, "inspect", "-f", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}", controlPlane)
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(networks)
+	if len(fields) == 0 {
+		return fmt.Errorf("control plane %s is on no network", controlPlane)
+	}
+	engine := p.zones.engineFor(instance.Zone)
+	network, err := p.nodeNetwork(ctx, region, engine, instance.Zone, fields[0])
 	if err != nil {
 		return err
 	}
@@ -210,19 +248,19 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 	if err != nil {
 		return fmt.Errorf("describing node group %s: %w", instance.Nodegroup, err)
 	}
-	container := kind + "-" + instance.ID
-	p.log.Info("joining an instance", "cluster", name, "instance", instance.ID, "address", instance.Address, "nodegroup", instance.Nodegroup)
-	_, err = docker(ctx, "run", "-d", "--name", container, "--hostname", instance.Hostname,
+	node := nodeContainer{name: kind + "-" + instance.ID, engine: engine}
+	p.log.Info("joining an instance", "cluster", name, "instance", instance.ID, "address", instance.Address, "nodegroup", instance.Nodegroup, "zone", instance.Zone, "engine", engine.String())
+	_, err = dockerOn(ctx, engine, "run", "-d", "--name", node.name, "--hostname", instance.Hostname,
 		"--privileged", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
 		"--tmpfs", "/tmp", "--tmpfs", "/run", "--volume", "/var", "--volume", "/lib/modules:/lib/modules:ro",
 		"--cgroupns=private", "--restart=on-failure:1", "--init=false",
-		"--network", strings.Fields(network)[0], "--ip", instance.Address,
+		"--network", network, "--ip", instance.Address,
 		"--label", "io.x-k8s.kind.cluster="+kind, "--label", "io.x-k8s.kind.role=worker", "--label", instanceLabel+"="+instance.ID,
 		"--tty", image)
 	if err != nil {
 		return err
 	}
-	if err := p.join(ctx, region, name, container, controlPlane, nodeRegistration{
+	if err := p.join(ctx, region, name, node, controlPlane, nodeRegistration{
 		Instance: instance,
 		Region:   region,
 		Labels:   nodegroup.Nodegroup.Labels,
@@ -230,17 +268,54 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 	}); err != nil {
 		// Removed so the next pass starts the instance over instead of finding a container
 		// that never joined.
-		if _, removeErr := docker(context.WithoutCancel(ctx), "rm", "-f", container); removeErr != nil {
-			return fmt.Errorf("%w; removing %s: %v", err, container, removeErr)
+		if _, removeErr := dockerOn(context.WithoutCancel(ctx), engine, "rm", "-f", node.name); removeErr != nil {
+			return fmt.Errorf("%w; removing %s: %v", err, node.name, removeErr)
 		}
 		return err
 	}
 	return nil
 }
 
-func (p *provisioner) join(ctx context.Context, region, name, container, controlPlane string, registration nodeRegistration) error {
-	if err := waitFor(ctx, 90*time.Second, container+" starting containerd", func() error {
-		state, err := docker(ctx, "exec", container, "systemctl", "is-active", "containerd")
+// nodeNetwork is the network a node container of zone joins on engine: the control plane's
+// own on the local engine, and on a remote one the same VPC's network, made there with the
+// zone's gateway and block and the local network's MTU.
+func (p *provisioner) nodeNetwork(ctx context.Context, region string, engine dockerEngine, zone, local string) (string, error) {
+	if !engine.remote() {
+		return local, nil
+	}
+	described, err := docker(ctx, "network", "inspect", local, "--format", `{{index .Labels "aws-emulator.vpc-id"}}`)
+	if err != nil {
+		return "", err
+	}
+	vpcID := strings.TrimSpace(described)
+	if vpcID == "" || vpcID == "<no value>" {
+		return "", fmt.Errorf("network %s names no VPC (label aws-emulator.vpc-id), so zone %s cannot get its network on %s", local, zone, engine)
+	}
+	cidr, subnets, err := p.vpcLayout(ctx, region, vpcID)
+	if err != nil {
+		return "", err
+	}
+	localRange, err := dockerAddressRange(cidr, subnets)
+	if err != nil {
+		return "", fmt.Errorf("VPC %s: %w", vpcID, err)
+	}
+	host := p.zones[zone]
+	if err := host.checkFits(zone, cidr, localRange, subnets); err != nil {
+		return "", err
+	}
+	mtu, err := networkMTU(ctx, local)
+	if err != nil {
+		return "", err
+	}
+	if mtu != p.vpcNetworkMTU {
+		return "", fmt.Errorf("network %s has MTU %d, not --vpc-network-mtu %d: a node of zone %s on %s would lose the packets the tunnel cannot carry; the network gets the MTU when the VPC's clusters are created again", local, mtu, p.vpcNetworkMTU, zone, engine)
+	}
+	return remoteVPCNetwork(ctx, engine, vpcID, cidr, host, mtu)
+}
+
+func (p *provisioner) join(ctx context.Context, region, name string, node nodeContainer, controlPlane string, registration nodeRegistration) error {
+	if err := waitFor(ctx, 90*time.Second, node.name+" starting containerd", func() error {
+		state, err := dockerOn(ctx, node.engine, "exec", node.name, "systemctl", "is-active", "containerd")
 		if err != nil || state != "active" {
 			return fmt.Errorf("containerd is %q", state)
 		}
@@ -261,26 +336,26 @@ func (p *provisioner) join(ctx context.Context, region, name, container, control
 		return err
 	}
 	// The kubelet starts with the image credential provider, so its files are there first.
-	pulls, err := p.nodePulls(ctx, region, name, container)
+	pulls, err := p.nodePulls(ctx, region, name)
 	if err != nil {
 		return err
 	}
-	if err := configureImagePulls(ctx, container, pulls); err != nil {
+	if err := configureImagePulls(ctx, node, pulls); err != nil {
 		return err
 	}
 	config := joinConfiguration(registration, fmt.Sprintf("%s:%d", endpoint, apiServerPort), match[1], match[2])
-	if err := dockerWithInput(ctx, config, "exec", "-i", container, "sh", "-c", "cat > /kind/join.yaml"); err != nil {
+	if err := dockerOnWithInput(ctx, node.engine, config, "exec", "-i", node.name, "sh", "-c", "cat > /kind/join.yaml"); err != nil {
 		return err
 	}
-	if _, err := docker(ctx, "exec", container, "kubeadm", "join", "--config", "/kind/join.yaml", "--skip-phases=preflight"); err != nil {
+	if _, err := dockerOn(ctx, node.engine, "exec", node.name, "kubeadm", "join", "--config", "/kind/join.yaml", "--skip-phases=preflight"); err != nil {
 		return fmt.Errorf("kubeadm join of %s: %w", registration.Instance.ID, err)
 	}
-	p.pullsConfigured[container] = true
+	p.pullsConfigured[node.name] = true
 	return nil
 }
 
-func (p *provisioner) removeNode(ctx context.Context, region, name, container string) error {
-	hostname, err := docker(ctx, "inspect", "-f", "{{.Config.Hostname}}", container)
+func (p *provisioner) removeNode(ctx context.Context, region, name string, node nodeContainer) error {
+	hostname, err := dockerOn(ctx, node.engine, "inspect", "-f", "{{.Config.Hostname}}", node.name)
 	if err != nil {
 		return err
 	}
@@ -291,19 +366,30 @@ func (p *provisioner) removeNode(ctx context.Context, region, name, container st
 	if err := clientset.CoreV1().Nodes().Delete(ctx, hostname, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting node %s: %w", hostname, err)
 	}
-	p.log.Info("removed a node whose instance is gone", "cluster", name, "node", hostname)
-	delete(p.pullsConfigured, container)
-	_, err = docker(ctx, "rm", "-f", container)
+	p.log.Info("removed a node whose instance is gone", "cluster", name, "node", hostname, "engine", node.engine.String())
+	delete(p.pullsConfigured, node.name)
+	_, err = dockerOn(ctx, node.engine, "rm", "-f", node.name)
 	return err
 }
 
-func dockerWithInput(ctx context.Context, input string, args ...string) error {
-	var stderr bytes.Buffer
-	command := exec.CommandContext(ctx, "docker", args...)
-	command.Stdin = strings.NewReader(input)
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+// removeRemoteNodes removes the node containers of a kind cluster that run on remote
+// engines, which kind's own delete, local only, leaves behind.
+func (p *provisioner) removeRemoteNodes(ctx context.Context, kind string) error {
+	containers, err := p.nodeContainers(ctx, kind, true)
+	if err != nil {
+		return err
+	}
+	var failures []string
+	for _, node := range containers {
+		if !node.engine.remote() {
+			continue
+		}
+		if _, err := dockerOn(ctx, node.engine, "rm", "-f", node.name); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("removing the remote nodes of %s: %s", kind, strings.Join(failures, "; "))
 	}
 	return nil
 }

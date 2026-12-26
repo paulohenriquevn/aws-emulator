@@ -62,6 +62,23 @@ type provisioner struct {
 	registryHost string
 	// pullsConfigured are the node containers this run configured to pull from it.
 	pullsConfigured map[string]bool
+	// zones are the Availability Zones whose node containers run on another machine.
+	zones zoneHosts
+	// vpcNetworkMTU is the MTU of the VPC networks, 0 for Docker's default.
+	vpcNetworkMTU int
+}
+
+// checkNetworkMTU refuses remote zones without an MTU: their nodes reach this host through a
+// tunnel, which carries less than Ethernet's 1500 bytes, so a VPC network at the default MTU
+// would drop every full-size packet between the hosts.
+func checkNetworkMTU(zones zoneHosts, mtu int) error {
+	if mtu < 0 || (mtu != 0 && (mtu < 1280 || mtu > 9000)) {
+		return fmt.Errorf("--vpc-network-mtu %d is outside 1280 to 9000", mtu)
+	}
+	if len(zones) > 0 && mtu == 0 {
+		return fmt.Errorf("--zone-docker-hosts names remote zones but --vpc-network-mtu is not set; set it to what the tunnel between the hosts carries")
+	}
+	return nil
 }
 
 func main() {
@@ -71,17 +88,19 @@ func main() {
 	interval := flag.Duration("interval", 5*time.Second, "time between two reconcile passes")
 	stsAliases := flag.String("sts-aliases", "", "comma-separated host:port names, besides AWS_ENDPOINT_URL's, that clients reach the same emulator by (localhost:9597 on the emulator's host); a token signed for one of them is accepted")
 	systemRoots := flag.String("system-roots", "", "PEM bundle of public roots that pods get with the emulator's CA (default: SSL_CERT_FILE, else the host's bundle)")
+	zoneDockerHosts := flag.String("zone-docker-hosts", "", "JSON file mapping Availability Zones to the remote Docker engines that run their node containers (zones.go); empty runs every node here")
+	vpcNetworkMTU := flag.Int("vpc-network-mtu", 0, "MTU of the VPC networks the provisioner creates; required with --zone-docker-hosts, set to what the tunnel between the hosts carries; 0 is Docker's default")
 	webhookImage := flag.String("pod-identity-webhook-image", envOr("POD_IDENTITY_WEBHOOK_IMAGE", defaultPodIdentityWebhookImage), "the amazon-eks-pod-identity-webhook image, pinned by digest; a copy of the default for a host ECR Public throttles")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*regions, *stateDir, *listen, *stsAliases, *systemRoots, *webhookImage, *interval, logger); err != nil {
+	if err := run(*regions, *stateDir, *listen, *stsAliases, *systemRoots, *webhookImage, *zoneDockerHosts, *vpcNetworkMTU, *interval, logger); err != nil {
 		logger.Error("eks-provisioner stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage string, interval time.Duration, logger *slog.Logger) error {
+func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneDockerHosts string, vpcNetworkMTU int, interval time.Duration, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -117,6 +136,13 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage string
 	if err := checkWebhookImage(webhookImage); err != nil {
 		return err
 	}
+	zones, err := loadZoneHosts(zoneDockerHosts)
+	if err != nil {
+		return err
+	}
+	if err := checkNetworkMTU(zones, vpcNetworkMTU); err != nil {
+		return err
+	}
 	_, port, found := strings.Cut(listen, ":")
 	if !found || port == "" {
 		return fmt.Errorf("--listen %q names no port", listen)
@@ -138,6 +164,8 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage string
 		addonsAt:        map[string]time.Time{},
 		webhookImage:    webhookImage,
 		registryHost:    emu.endpoint.Host,
+		zones:           zones,
+		vpcNetworkMTU:   vpcNetworkMTU,
 		pullsConfigured: map[string]bool{},
 	}
 	served := make(chan error, 1)
@@ -244,6 +272,9 @@ func (p *provisioner) teardown(ctx context.Context, region, name string) error {
 		if strings.HasPrefix(container, kindName(region, name)+"-") {
 			delete(p.pullsConfigured, container)
 		}
+	}
+	if err := p.removeRemoteNodes(ctx, kindName(region, name)); err != nil {
+		return err
 	}
 	if err := p.kind.Delete(kindName(region, name), filepath.Join(p.clusterDir(region, name), "kubeconfig")); err != nil {
 		return fmt.Errorf("kind delete cluster %s: %w", kindName(region, name), err)
