@@ -212,16 +212,26 @@ func deleteUnknownFiles(dir string, known map[string]bool) error {
 // reconcileRegionVolumes runs a pass over the Region's volumes and the node containers that
 // are running.
 func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string) error {
-	listed, err := docker(ctx, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
-		"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
-	if err != nil {
-		return err
-	}
 	byInstance := map[string]string{}
-	for _, line := range strings.Split(listed, "\n") {
-		id, container, ok := strings.Cut(strings.TrimSpace(line), " ")
-		// Another provisioner on the host may run nodes too; its clusters have no state here.
-		if ok && p.provisioned(region, strings.TrimSuffix(strings.TrimPrefix(container, kindName(region, "")), "-"+id)) {
+	// remote are the instances whose node runs on another machine: a volume is a loop device
+	// of this host's kernel, which a container there cannot open.
+	remote := map[string]dockerEngine{}
+	for _, engine := range p.zones.engines() {
+		listed, err := dockerOn(ctx, engine, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
+			"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
+		if err != nil {
+			return fmt.Errorf("listing the nodes on %s: %w", engine, err)
+		}
+		for _, line := range strings.Split(listed, "\n") {
+			id, container, ok := strings.Cut(strings.TrimSpace(line), " ")
+			// Another provisioner on the host may run nodes too; its clusters have no state here.
+			if !ok || !p.provisioned(region, strings.TrimSuffix(strings.TrimPrefix(container, kindName(region, "")), "-"+id)) {
+				continue
+			}
+			if engine.remote() {
+				remote[id] = engine
+				continue
+			}
 			byInstance[id] = container
 		}
 	}
@@ -232,6 +242,7 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	slices.Sort(nodes)
 
 	var volumes []volume
+	var refused []error
 	paginator := ec2.NewDescribeVolumesPaginator(p.ec2(region), &ec2.DescribeVolumesInput{})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
@@ -239,6 +250,11 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 			return fmt.Errorf("listing volumes: %w", err)
 		}
 		for _, described := range page.Volumes {
+			// Left out, so the other volumes are still served, and reported after them.
+			if err := refuseRemoteAttachment(described, remote); err != nil {
+				refused = append(refused, err)
+				continue
+			}
 			volumes = append(volumes, attachmentOf(described, byInstance))
 		}
 	}
@@ -247,8 +263,23 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	if err != nil {
 		return err
 	}
-	return reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
+	err = reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
 		filepath.Join(p.stateDir, "snapshots", region), volumes, snapshots, nodes)
+	return errors.Join(append([]error{err}, refused...)...)
+}
+
+// refuseRemoteAttachment fails a volume attached to an instance of a remote zone, other than
+// the instance's root volume, instead of leaving it attached in EC2 and missing on the node.
+func refuseRemoteAttachment(described ec2types.Volume, remote map[string]dockerEngine) error {
+	for _, attachment := range described.Attachments {
+		if aws.ToBool(attachment.DeleteOnTermination) {
+			continue
+		}
+		if engine, ok := remote[aws.ToString(attachment.InstanceId)]; ok {
+			return fmt.Errorf("volume %s is attached to instance %s, whose node runs on %s: EBS volumes are loop devices of this host and reach only its own nodes", aws.ToString(described.VolumeId), aws.ToString(attachment.InstanceId), engine)
+		}
+	}
+	return nil
 }
 
 // attachmentOf reads a volume and the node it is attached to. The root volume of an instance

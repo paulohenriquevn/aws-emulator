@@ -241,7 +241,7 @@ func (p *provisioner) provisionControlPlane(ctx context.Context, region string, 
 	if err != nil {
 		return err
 	}
-	network, err := vpcNetwork(ctx, vpcID, cidr, subnets)
+	network, err := vpcNetwork(ctx, vpcID, cidr, subnets, p.vpcNetworkMTU)
 	if err != nil {
 		return err
 	}
