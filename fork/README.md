@@ -386,9 +386,13 @@ exists with another MTU is refused. A volume attached to an instance of a remote
 refused too, since EBS volumes are loop devices of this host; it stays in the Region's list
 with its data. Every pass sweeps the remote engines for node containers whose kind cluster is
 gone, so a cluster deleted while an engine was down loses its remote nodes when the engine is
-back. A command on a remote engine gives up after five minutes, and an engine that does not
-answer leaves its zone alone (no node started elsewhere, none removed) while the other zones
-go on. A node container whose join never finished is removed and joined again. Drain a zone
+back. Each pass asks every remote engine for its version first, with a 30 second limit, and an
+engine that does not answer leaves its zone alone for the pass (no node started elsewhere,
+none removed, an error logged) while the other zones go on; any other command on a remote
+engine gives up after five minutes. A node container whose kubelet has no kubeconfig, which
+kubeadm join writes last, is removed and joined again; a stopped node that did join is kept.
+A remote engine belongs to one provisioner: the sweep removes every node container there
+whose cluster this provisioner does not run. Drain a zone
 before taking it out of the file or giving it another `docker_host`: the provisioner lists only
 the engines the file names, so nodes left on the old one are not seen.
 

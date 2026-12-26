@@ -218,6 +218,9 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	// of this host's kernel, which a container there cannot open.
 	remote := map[string]dockerEngine{}
 	for _, engine := range p.zones.engines() {
+		if _, down := p.enginesDown[engine]; down {
+			continue
+		}
 		listed, err := dockerOn(ctx, engine, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
 			"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
 		if err != nil {

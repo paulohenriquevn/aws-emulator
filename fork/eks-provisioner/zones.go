@@ -108,6 +108,9 @@ func parseZoneHosts(raw []byte) (zoneHosts, error) {
 			if zone != other && host.Gateway == peer.Gateway {
 				return nil, fmt.Errorf("zones %s and %s have the same gateway %s", zone, other, host.Gateway)
 			}
+			if peer.IPRange.Contains(host.Gateway) {
+				return nil, fmt.Errorf("zone %s's gateway %s is inside the ip_range of zone %s, which its engine hands out", zone, host.Gateway, other)
+			}
 		}
 	}
 	return file.Zones, nil

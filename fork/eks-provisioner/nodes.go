@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
@@ -117,8 +118,10 @@ func (p *provisioner) reconcileNodes(ctx context.Context, region, name string) e
 	containers, unreachable := p.nodeContainers(ctx, kindName(region, name), true)
 	wanted := map[string]bool{}
 	var failures []string
+	// Logged, not failed: the cluster's other zones and its add-ons go on at their pace,
+	// and the zone's node is neither started elsewhere nor removed.
 	for _, err := range unreachable {
-		failures = append(failures, err.Error())
+		p.log.Error("a remote engine is unreachable", "cluster", name, "error", err)
 	}
 	for _, instance := range instances {
 		wanted[instance.ID] = true
@@ -217,21 +220,18 @@ type nodeContainer struct {
 	engine dockerEngine
 }
 
-// nodeJoined tells whether kubeadm join finished on a node container: it writes the
-// kubelet's kubeconfig last.
+// nodeJoined tells whether kubeadm join finished on a node container, running or stopped:
+// it writes the kubelet's kubeconfig last. Only a file Docker reports missing counts as not
+// joined; any other failure is an error, so a stopped node that did join keeps its data.
 func nodeJoined(ctx context.Context, node nodeContainer) (bool, error) {
-	state, err := dockerOn(ctx, node.engine, "inspect", "-f", "{{.State.Running}}", node.name)
-	if err != nil {
-		return false, err
+	_, err := dockerOn(ctx, node.engine, "cp", node.name+":/etc/kubernetes/kubelet.conf", "-")
+	if err == nil {
+		return true, nil
 	}
-	if state != "true" {
+	if strings.Contains(err.Error(), "Could not find the file") {
 		return false, nil
 	}
-	out, err := dockerOn(ctx, node.engine, "exec", node.name, "sh", "-c", "test -s /etc/kubernetes/kubelet.conf && echo joined || echo missing")
-	if err != nil {
-		return false, err
-	}
-	return out == "joined", nil
+	return false, err
 }
 
 // nodeContainers lists the node containers of a kind cluster on every engine, by the
@@ -241,6 +241,10 @@ func (p *provisioner) nodeContainers(ctx context.Context, kind string, all bool)
 	containers := map[string]nodeContainer{}
 	unreachable := map[dockerEngine]error{}
 	for _, engine := range p.zones.engines() {
+		if err, down := p.enginesDown[engine]; down {
+			unreachable[engine] = err
+			continue
+		}
 		args := []string{"ps"}
 		if all {
 			args = append(args, "-a")
@@ -338,9 +342,15 @@ func (p *provisioner) nodeNetwork(ctx context.Context, region, name string, engi
 	if err != nil {
 		return "", err
 	}
-	localRange, err := dockerAddressRange(cidr, subnets)
+	// The block the local network really hands out from, which a subnet added later does
+	// not move.
+	ranges, err := docker(ctx, "network", "inspect", local, "--format", "{{range .IPAM.Config}}{{.IPRange}} {{end}}")
 	if err != nil {
-		return "", fmt.Errorf("VPC %s: %w", vpcID, err)
+		return "", err
+	}
+	localRange, err := netip.ParsePrefix(strings.TrimSpace(ranges))
+	if err != nil {
+		return "", fmt.Errorf("network %s hands out addresses from %q, not one block, so no block is free for zone %s: %w", local, strings.TrimSpace(ranges), zone, err)
 	}
 	host := p.zones[zone]
 	if err := host.checkFits(zone, cidr, localRange, subnets); err != nil {
@@ -428,6 +438,9 @@ func (p *provisioner) sweepRemoteNodes(ctx context.Context, region string, clust
 	var failures []string
 	for _, engine := range p.zones.engines() {
 		if !engine.remote() {
+			continue
+		}
+		if _, down := p.enginesDown[engine]; down {
 			continue
 		}
 		listed, err := dockerOn(ctx, engine, "ps", "-a", "--filter", "label="+instanceLabel,
