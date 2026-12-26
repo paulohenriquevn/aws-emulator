@@ -212,6 +212,7 @@ func deleteUnknownFiles(dir string, known map[string]bool) error {
 // reconcileRegionVolumes runs a pass over the Region's volumes and the node containers that
 // are running.
 func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string) error {
+	var refused []error
 	byInstance := map[string]string{}
 	// remote are the instances whose node runs on another machine: a volume is a loop device
 	// of this host's kernel, which a container there cannot open.
@@ -220,7 +221,13 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 		listed, err := dockerOn(ctx, engine, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
 			"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
 		if err != nil {
-			return fmt.Errorf("listing the nodes on %s: %w", engine, err)
+			if !engine.remote() {
+				return err
+			}
+			// A remote engine only tells which attachments to refuse; this host's volumes are
+			// still served while it is unreachable.
+			refused = append(refused, fmt.Errorf("listing the nodes on %s: %w", engine, err))
+			continue
 		}
 		for _, line := range strings.Split(listed, "\n") {
 			id, container, ok := strings.Cut(strings.TrimSpace(line), " ")
@@ -242,7 +249,6 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	slices.Sort(nodes)
 
 	var volumes []volume
-	var refused []error
 	paginator := ec2.NewDescribeVolumesPaginator(p.ec2(region), &ec2.DescribeVolumesInput{})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
@@ -250,12 +256,11 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 			return fmt.Errorf("listing volumes: %w", err)
 		}
 		for _, described := range page.Volumes {
-			// Left out, so the other volumes are still served, and reported after them.
-			if err := refuseRemoteAttachment(described, remote); err != nil {
+			read, err := regionVolume(described, byInstance, remote)
+			if err != nil {
 				refused = append(refused, err)
-				continue
 			}
-			volumes = append(volumes, attachmentOf(described, byInstance))
+			volumes = append(volumes, read)
 		}
 	}
 	// After the volumes, so the snapshot of a volume just listed is in the list.
@@ -266,6 +271,12 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	err = reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
 		filepath.Join(p.stateDir, "snapshots", region), volumes, snapshots, nodes)
 	return errors.Join(append([]error{err}, refused...)...)
+}
+
+// regionVolume reads a volume of the Region. One attached to an instance of a remote zone is
+// kept with no node, so its data stays, and comes back with the error that reports it.
+func regionVolume(described ec2types.Volume, byInstance map[string]string, remote map[string]dockerEngine) (volume, error) {
+	return attachmentOf(described, byInstance), refuseRemoteAttachment(described, remote)
 }
 
 // refuseRemoteAttachment fails a volume attached to an instance of a remote zone, other than
