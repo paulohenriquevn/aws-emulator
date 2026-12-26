@@ -111,11 +111,24 @@ func ensureVPCNetwork(ctx context.Context, engine dockerEngine, vpcID string, ci
 			continue
 		}
 		described, err := dockerOn(ctx, engine, "network", "inspect", name, "--format",
-			`{{range .IPAM.Config}}{{.Gateway}}{{end}} {{index .Options "`+mtuOption+`"}}`)
+			`{{range .IPAM.Config}}{{.Gateway}}{{end}} {{index .Options "`+mtuOption+`"}} {{range .IPAM.Config}}{{.IPRange}}{{end}}`)
 		if err != nil {
 			return "", err
 		}
-		gotGateway, gotMTU, _ := strings.Cut(described, " ")
+		fields := strings.Fields(described)
+		for len(fields) < 3 {
+			fields = append(fields, "")
+		}
+		gotGateway, gotMTU, gotRange := fields[0], fields[1], fields[2]
+		if engine.remote() {
+			want, err := ipRange()
+			if err != nil {
+				return "", err
+			}
+			if gotRange != want.String() {
+				return "", fmt.Errorf("network %s on %s hands out %q for VPC %s, not the zone's ip_range %s; remove it, the provisioner makes it again", name, engine, gotRange, vpcID, want)
+			}
+		}
 		// A local network keeps the gateway it was adopted with, as before; a remote one must
 		// hold the zone's, or its containers route to the internet through the wrong host.
 		if engine.remote() && gotGateway != gateway.String() {

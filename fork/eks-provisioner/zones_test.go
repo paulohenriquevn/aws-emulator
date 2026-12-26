@@ -350,3 +350,26 @@ func TestAVolumeAttachedToANodeOfARemoteZoneIsRefused(t *testing.T) {
 		t.Errorf("a volume on a local node was refused: %v", err)
 	}
 }
+
+func TestARemoteNetworkIsAdoptedOnlyWithTheZonesBlock(t *testing.T) {
+	host := mustZones(t, remoteZones)["us-east-1c"]
+	for described, want := range map[string]bool{
+		"10.40.0.3 1370 10.40.255.192/27": true,
+		"10.40.0.3 1370 10.40.255.160/27": false,
+	} {
+		fakeDocker(t, func(args []string) (string, error) {
+			args = args[2:]
+			switch {
+			case args[1] == "ls":
+				return "vpc", nil
+			case strings.Contains(args[4], ".Subnet"):
+				return "10.40.0.0/16 ", nil
+			}
+			return described, nil
+		})
+		name, err := remoteVPCNetwork(context.Background(), dockerEngine{host: host.DockerHost}, "vpc-1", netip.MustParsePrefix("10.40.0.0/16"), host, 1370)
+		if want != (err == nil && name == "vpc") {
+			t.Errorf("%s: %q, %v", described, name, err)
+		}
+	}
+}

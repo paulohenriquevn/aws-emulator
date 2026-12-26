@@ -199,6 +199,8 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneD
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		// Once a pass, for every Region: an engine that is down costs the pass one probe.
+		p.enginesDown = p.probeEngines(ctx)
 		for _, region := range p.regions {
 			if err := p.reconcileRegion(ctx, region); err != nil {
 				logger.Error("reconcile pass", "region", region, "error", err)
@@ -216,7 +218,6 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneD
 
 // reconcileRegion makes the kind clusters of a Region match its EKS clusters.
 func (p *provisioner) reconcileRegion(ctx context.Context, region string) error {
-	p.enginesDown = p.probeEngines(ctx)
 	client := p.eks(region)
 	paginator := eks.NewListClustersPaginator(client, &eks.ListClustersInput{})
 	present := map[string]bool{}
