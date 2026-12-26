@@ -6,8 +6,6 @@
 # An attached volume is a loop device of the host's kernel, which every cluster on the host
 # shares, so each step ends by counting the ones this provisioner holds.
 EBS_CSI_CHART_VERSION=2.70.0
-# The release of the csi-snapshotter that chart runs.
-SNAPSHOTTER_VERSION=8.7.1
 VOLUMES=$WORK/provisioner/volumes
 all_loops() { "${AS_ROOT[@]}" losetup --list --noheadings --raw --output NAME,BACK-FILE | sort; }
 our_loops() { all_loops | grep -F "$VOLUMES/" || true; }
@@ -31,12 +29,14 @@ CSI_ACTIONS='["ec2:DescribeAvailabilityZones","ec2:DescribeInstances","ec2:Descr
 aws iam put-role-policy --role-name "$CLUSTER-ebs-csi" --policy-name ebs-csi --policy-document \
   "$(jq -cn --argjson actions "$CSI_ACTIONS" '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:$actions,Resource:"*"}]}')"
 # The driver's chart adds its snapshotter only to a cluster that has the snapshot CRDs.
-SNAPSHOTTER=https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/v$SNAPSHOTTER_VERSION
+# The manifests and the chart are kept here as published (testdata/e2e-manifests/SOURCES):
+# fetched from raw.githubusercontent.com, they failed the run whenever it answered 503.
+MANIFESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/testdata/e2e-manifests"
 for crd in volumesnapshotclasses volumesnapshotcontents volumesnapshots; do
-  kubectl apply -f "$SNAPSHOTTER/client/config/crd/snapshot.storage.k8s.io_$crd.yaml" >>"$LOG"
+  kubectl apply -f "$MANIFESTS/snapshot.storage.k8s.io_$crd.yaml" >>"$LOG"
 done
 for manifest in rbac-snapshot-controller setup-snapshot-controller; do
-  kubectl apply -f "$SNAPSHOTTER/deploy/kubernetes/snapshot-controller/$manifest.yaml" >>"$LOG"
+  kubectl apply -f "$MANIFESTS/$manifest.yaml" >>"$LOG"
 done
 # The chart's own images come from ECR Public, which throttles the shared addresses of
 # GitHub's runners (TOOMANYREQUESTS on its manifests, run 49964977139). The same releases are
@@ -63,8 +63,7 @@ for entry in $EBS_CSI_IMAGES; do
   EBS_CSI_IMAGE_VALUES+=(--set "$key.repository=${image%:*}" --set "$key.tag=${image##*:}")
 done
 say "the EBS CSI driver images are loaded into the nodes"
-helm upgrade --install aws-ebs-csi-driver aws-ebs-csi-driver --version "$EBS_CSI_CHART_VERSION" \
-  --repo https://kubernetes-sigs.github.io/aws-ebs-csi-driver --namespace kube-system \
+helm upgrade --install aws-ebs-csi-driver "$MANIFESTS/aws-ebs-csi-driver-$EBS_CSI_CHART_VERSION.tgz" --namespace kube-system \
   "${EBS_CSI_IMAGE_VALUES[@]}" --set controller.replicaCount=1 --set controller.region="$REGION" --set node.metadataSources=kubernetes \
   --set-json 'node.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"node-role.kubernetes.io/control-plane","operator":"DoesNotExist"}]}]}}}' \
   --set-string "controller.serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$CSI_ROLE" \
