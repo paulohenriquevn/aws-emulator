@@ -66,6 +66,31 @@ type provisioner struct {
 	zones zoneHosts
 	// vpcNetworkMTU is the MTU of the VPC networks, 0 for Docker's default.
 	vpcNetworkMTU int
+	// enginesDown are the remote engines that did not answer this pass's probe.
+	enginesDown map[dockerEngine]error
+}
+
+// engineProbeTimeout bounds the one probe of a remote engine each pass, so an engine that
+// does not answer costs a pass this long and not a deadline per command.
+const engineProbeTimeout = 30 * time.Second
+
+// probeEngines asks every remote engine for its version once, and returns the ones that did
+// not answer: the pass leaves their zones alone.
+func (p *provisioner) probeEngines(ctx context.Context) map[dockerEngine]error {
+	down := map[dockerEngine]error{}
+	for _, engine := range p.zones.engines() {
+		if !engine.remote() {
+			continue
+		}
+		probe, cancel := context.WithTimeout(ctx, engineProbeTimeout)
+		_, err := dockerOn(probe, engine, "version", "--format", "{{.Server.Version}}")
+		cancel()
+		if err != nil {
+			down[engine] = fmt.Errorf("%s did not answer: %w", engine, err)
+			p.log.Error("a remote engine did not answer", "engine", engine.String(), "error", err)
+		}
+	}
+	return down
 }
 
 // checkNetworkMTU refuses remote zones without an MTU: their nodes reach this host through a
@@ -191,6 +216,7 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneD
 
 // reconcileRegion makes the kind clusters of a Region match its EKS clusters.
 func (p *provisioner) reconcileRegion(ctx context.Context, region string) error {
+	p.enginesDown = p.probeEngines(ctx)
 	client := p.eks(region)
 	paginator := eks.NewListClustersPaginator(client, &eks.ListClustersInput{})
 	present := map[string]bool{}

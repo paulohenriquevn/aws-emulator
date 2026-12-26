@@ -66,6 +66,9 @@ func TestZoneHostsThatCannotWorkAreRefused(t *testing.T) {
 		"overlapping blocks": `{"zones": {
 			"us-east-1c": {"docker_host": "ssh://h", "gateway": "10.40.0.3", "ip_range": "10.40.255.192/27"},
 			"us-east-1d": {"docker_host": "ssh://g", "gateway": "10.40.16.3", "ip_range": "10.40.255.192/28"}}}`,
+		"a gateway inside another zone's block": `{"zones": {
+			"us-east-1c": {"docker_host": "ssh://h", "gateway": "10.40.255.170", "ip_range": "10.40.255.192/27"},
+			"us-east-1d": {"docker_host": "ssh://g", "gateway": "10.40.16.3", "ip_range": "10.40.255.160/27"}}}`,
 		"the same gateway": `{"zones": {
 			"us-east-1c": {"docker_host": "ssh://h", "gateway": "10.40.0.3", "ip_range": "10.40.255.192/27"},
 			"us-east-1d": {"docker_host": "ssh://g", "gateway": "10.40.0.3", "ip_range": "10.40.255.160/27"}}}`,
@@ -259,23 +262,54 @@ func TestARemoteNodeIsRemovedOnlyWhenItsClusterIsGone(t *testing.T) {
 func TestANodeContainerIsJoinedOnlyWhenTheKubeletHasItsKubeconfig(t *testing.T) {
 	node := nodeContainer{name: "kind-a-i-3", engine: dockerEngine{host: "ssh://h"}}
 	for name, c := range map[string]struct {
-		running, file string
-		want          bool
+		err     error
+		want    bool
+		wantErr bool
 	}{
-		"stopped":           {"false", "joined", false},
-		"join not finished": {"true", "missing", false},
-		"joined":            {"true", "joined", true},
+		// docker cp reads a stopped container as well, so a stopped node that joined stays.
+		"joined, running or stopped": {nil, true, false},
+		"join not finished":          {errors.New(`Error response from daemon: Could not find the file /etc/kubernetes/kubelet.conf in container kind-a-i-3`), false, false},
+		"engine unreachable":         {errors.New("ssh: connect to host 10.78.0.2: Connection timed out"), false, true},
 	} {
 		fakeDocker(t, func(args []string) (string, error) {
-			if slices.Contains(args, "inspect") {
-				return c.running, nil
+			if !slices.Contains(args, "cp") {
+				t.Errorf("%s: ran %v", name, args)
 			}
-			return c.file, nil
+			return "", c.err
 		})
 		joined, err := nodeJoined(context.Background(), node)
-		if err != nil || joined != c.want {
+		if joined != c.want || (err != nil) != c.wantErr {
 			t.Errorf("%s: joined %v, err %v", name, joined, err)
 		}
+	}
+}
+
+func TestARemoteEngineThatDoesNotAnswerIsLeftAloneForThePass(t *testing.T) {
+	p := &provisioner{zones: mustZones(t, remoteZones), log: slog.New(slog.DiscardHandler)}
+	fakeDocker(t, func(args []string) (string, error) {
+		if args[0] == "--host" {
+			return "", errors.New("context deadline exceeded")
+		}
+		t.Errorf("the local engine was probed: %v", args)
+		return "", nil
+	})
+	down := p.probeEngines(context.Background())
+	if _, ok := down[dockerEngine{host: "ssh://provisioner@10.78.0.2"}]; !ok || len(down) != 1 {
+		t.Fatalf("down is %v", down)
+	}
+	p.enginesDown = down
+	fakeDocker(t, func(args []string) (string, error) {
+		if args[0] == "--host" {
+			t.Errorf("an engine that is down was asked again in the same pass: %v", args)
+		}
+		return "i-1 kind-a-i-1", nil
+	})
+	nodes, unreachable := p.nodeContainers(context.Background(), "kind-a", true)
+	if len(nodes) != 1 || len(unreachable) != 1 {
+		t.Errorf("nodes %v, unreachable %v", nodes, unreachable)
+	}
+	if err := p.sweepRemoteNodes(context.Background(), "us-east-1", nil); err != nil {
+		t.Errorf("the sweep failed on an engine it should skip: %v", err)
 	}
 }
 
