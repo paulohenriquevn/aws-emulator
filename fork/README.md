@@ -359,6 +359,43 @@ Limits:
 - The provisioner deletes the data of a volume the emulator no longer lists, so volumes do not
   outlive an emulator that restarts without its state.
 
+#### Zones on other machines
+
+`--zone-docker-hosts <file>` runs the node containers of some Availability Zones on other
+machines, one machine per zone, so a host that cannot hold every node can still spread a node
+group across zones:
+
+```json
+{"zones": {"us-east-1c": {"docker_host": "ssh://provisioner@10.78.0.2", "gateway": "10.40.0.3", "ip_range": "10.40.255.192/27"}}}
+```
+
+The provisioner runs `docker --host <docker_host>` for the zone's node containers: run, exec,
+inspect and rm. The control planes, the emulator and the token webhook stay on the local host.
+Before the first node of the zone, it creates the VPC's network on that engine with the VPC's
+CIDR, the zone's `gateway` (the address that machine's bridge holds, and the default route of
+its containers) and `ip_range`. The gateway may not be the VPC's own, nor an address EC2 hands
+out (it must be one of the five a subnet reserves, or outside every subnet), and the block
+may not overlap a subnet or the local block.
+
+The provisioner does not join the two bridges: the machines do, at layer 2 (a VXLAN over a
+tunnel, attached to the VPC's bridge on both), so an instance keeps its EC2 address and still
+reaches the emulator, the API servers and the webhook at the VPC's gateway on this host. The
+tunnel carries less than 1500 bytes, so `--vpc-network-mtu` is required with remote zones: it
+is the MTU every VPC network is created with, here and there, and a network that already
+exists with another MTU is refused. A volume attached to an instance of a remote zone is
+refused too, since EBS volumes are loop devices of this host; it stays in the Region's list
+with its data. Every pass sweeps the remote engines for node containers whose kind cluster is
+gone, so a cluster deleted while an engine was down loses its remote nodes when the engine is
+back. Each pass asks every remote engine for its version first, with a 30 second limit, and an
+engine that does not answer leaves its zone alone for the pass (no node started elsewhere,
+none removed, an error logged) while the other zones go on; any other command on a remote
+engine gives up after five minutes. A node container whose kubelet has no kubeconfig, which
+kubeadm join writes last, is removed and joined again; a stopped node that did join is kept.
+A remote engine belongs to one provisioner: the sweep removes every node container there
+whose cluster this provisioner does not run. Drain a zone
+before taking it out of the file or giving it another `docker_host`: the provisioner lists only
+the engines the file names, so nodes left on the old one are not seen.
+
 ## IAM on every service
 
 Upstream asks IAM only from IAM itself, Secrets Manager, ACM and part of KMS; every other service

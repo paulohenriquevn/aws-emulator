@@ -288,11 +288,11 @@ func (p *provisioner) registryToken(ctx context.Context, region string) (*ecrtyp
 // configureImagePulls writes the registry's host configuration and the credential
 // provider on a node container. Writing them again is harmless: containerd reads a host's
 // configuration at each pull, and the kubelet reads the provider at each pull too.
-func configureImagePulls(ctx context.Context, container string, pulls registryPulls) error {
+func configureImagePulls(ctx context.Context, node nodeContainer, pulls registryPulls) error {
 	for _, file := range pulls.files() {
-		if err := dockerWithInput(ctx, string(file.Content), "exec", "-i", container, "sh", "-c",
+		if err := dockerOnWithInput(ctx, node.engine, string(file.Content), "exec", "-i", node.name, "sh", "-c",
 			`mkdir -p "$(dirname "$1")" && cat > "$1.tmp" && chmod "$2" "$1.tmp" && mv "$1.tmp" "$1"`, "sh", file.Path, file.Mode); err != nil {
-			return fmt.Errorf("writing %s on %s: %w", file.Path, container, err)
+			return fmt.Errorf("writing %s on %s: %w", file.Path, node.name, err)
 		}
 	}
 	return nil
@@ -300,8 +300,8 @@ func configureImagePulls(ctx context.Context, container string, pulls registryPu
 
 // enableCredentialProviderOn turns the provider on for a node that joined without its
 // flags, and restarts its kubelet, which leaves its pods running.
-func enableCredentialProviderOn(ctx context.Context, container string) error {
-	flags, err := docker(ctx, "exec", container, "cat", kubeletFlagsFile)
+func enableCredentialProviderOn(ctx context.Context, node nodeContainer) error {
+	flags, err := dockerOn(ctx, node.engine, "exec", node.name, "cat", kubeletFlagsFile)
 	if err != nil {
 		return err
 	}
@@ -309,23 +309,26 @@ func enableCredentialProviderOn(ctx context.Context, container string) error {
 	if err != nil || !changed {
 		return err
 	}
-	if err := dockerWithInput(ctx, enabled, "exec", "-i", container, "sh", "-c", `cat > "$1"`, "sh", kubeletFlagsFile); err != nil {
+	if err := dockerOnWithInput(ctx, node.engine, enabled, "exec", "-i", node.name, "sh", "-c", `cat > "$1"`, "sh", kubeletFlagsFile); err != nil {
 		return err
 	}
-	_, err = docker(ctx, "exec", container, "systemctl", "restart", "kubelet")
+	_, err = dockerOn(ctx, node.engine, "exec", node.name, "systemctl", "restart", "kubelet")
 	return err
 }
 
-// nodePulls is the registryPulls of a node container: the provider reaches the
-// provisioner at the gateway of the node's network, as the API servers do.
-func (p *provisioner) nodePulls(ctx context.Context, region, name, container string) (registryPulls, error) {
-	gateways, err := docker(ctx, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}", container)
+// nodePulls is the registryPulls of the nodes of a cluster: the provider reaches the
+// provisioner at the gateway of the control plane's network, as the API servers do. It is
+// the control plane's and not the node's, because a node of a remote zone has its own
+// host's gateway, and the provisioner listens on this host.
+func (p *provisioner) nodePulls(ctx context.Context, region, name string) (registryPulls, error) {
+	controlPlane := kindName(region, name) + "-control-plane"
+	gateways, err := docker(ctx, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}", controlPlane)
 	if err != nil {
 		return registryPulls{}, err
 	}
 	fields := strings.Fields(gateways)
 	if len(fields) == 0 {
-		return registryPulls{}, fmt.Errorf("node %s has no network gateway", container)
+		return registryPulls{}, fmt.Errorf("control plane %s has no network gateway", controlPlane)
 	}
 	return registryPulls{
 		RegistryHost:   p.registryHost,
@@ -336,20 +339,20 @@ func (p *provisioner) nodePulls(ctx context.Context, region, name, container str
 }
 
 // ensureImagePulls configures a node that joined earlier, once per provisioner run.
-func (p *provisioner) ensureImagePulls(ctx context.Context, region, name, container string) error {
-	if p.pullsConfigured[container] {
+func (p *provisioner) ensureImagePulls(ctx context.Context, region, name string, node nodeContainer) error {
+	if p.pullsConfigured[node.name] {
 		return nil
 	}
-	pulls, err := p.nodePulls(ctx, region, name, container)
+	pulls, err := p.nodePulls(ctx, region, name)
 	if err != nil {
 		return err
 	}
-	if err := configureImagePulls(ctx, container, pulls); err != nil {
+	if err := configureImagePulls(ctx, node, pulls); err != nil {
 		return err
 	}
-	if err := enableCredentialProviderOn(ctx, container); err != nil {
-		return fmt.Errorf("turning the image credential provider on for %s: %w", container, err)
+	if err := enableCredentialProviderOn(ctx, node); err != nil {
+		return fmt.Errorf("turning the image credential provider on for %s: %w", node.name, err)
 	}
-	p.pullsConfigured[container] = true
+	p.pullsConfigured[node.name] = true
 	return nil
 }

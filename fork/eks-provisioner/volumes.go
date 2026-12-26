@@ -212,16 +212,36 @@ func deleteUnknownFiles(dir string, known map[string]bool) error {
 // reconcileRegionVolumes runs a pass over the Region's volumes and the node containers that
 // are running.
 func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string) error {
-	listed, err := docker(ctx, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
-		"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
-	if err != nil {
-		return err
-	}
+	var refused []error
 	byInstance := map[string]string{}
-	for _, line := range strings.Split(listed, "\n") {
-		id, container, ok := strings.Cut(strings.TrimSpace(line), " ")
-		// Another provisioner on the host may run nodes too; its clusters have no state here.
-		if ok && p.provisioned(region, strings.TrimSuffix(strings.TrimPrefix(container, kindName(region, "")), "-"+id)) {
+	// remote are the instances whose node runs on another machine: a volume is a loop device
+	// of this host's kernel, which a container there cannot open.
+	remote := map[string]dockerEngine{}
+	for _, engine := range p.zones.engines() {
+		if _, down := p.enginesDown[engine]; down {
+			continue
+		}
+		listed, err := dockerOn(ctx, engine, "ps", "--filter", "label="+instanceLabel, "--filter", "name=^"+kindName(region, ""),
+			"--format", `{{.Label "`+instanceLabel+`"}} {{.Names}}`)
+		if err != nil {
+			if !engine.remote() {
+				return err
+			}
+			// A remote engine only tells which attachments to refuse; this host's volumes are
+			// still served while it is unreachable.
+			refused = append(refused, fmt.Errorf("listing the nodes on %s: %w", engine, err))
+			continue
+		}
+		for _, line := range strings.Split(listed, "\n") {
+			id, container, ok := strings.Cut(strings.TrimSpace(line), " ")
+			// Another provisioner on the host may run nodes too; its clusters have no state here.
+			if !ok || !p.provisioned(region, strings.TrimSuffix(strings.TrimPrefix(container, kindName(region, "")), "-"+id)) {
+				continue
+			}
+			if engine.remote() {
+				remote[id] = engine
+				continue
+			}
 			byInstance[id] = container
 		}
 	}
@@ -239,7 +259,11 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 			return fmt.Errorf("listing volumes: %w", err)
 		}
 		for _, described := range page.Volumes {
-			volumes = append(volumes, attachmentOf(described, byInstance))
+			read, err := regionVolume(described, byInstance, remote)
+			if err != nil {
+				refused = append(refused, err)
+			}
+			volumes = append(volumes, read)
 		}
 	}
 	// After the volumes, so the snapshot of a volume just listed is in the list.
@@ -247,8 +271,29 @@ func (p *provisioner) reconcileRegionVolumes(ctx context.Context, region string)
 	if err != nil {
 		return err
 	}
-	return reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
+	err = reconcileStorage(ctx, hostDevices{}, filepath.Join(p.stateDir, "volumes", region),
 		filepath.Join(p.stateDir, "snapshots", region), volumes, snapshots, nodes)
+	return errors.Join(append([]error{err}, refused...)...)
+}
+
+// regionVolume reads a volume of the Region. One attached to an instance of a remote zone is
+// kept with no node, so its data stays, and comes back with the error that reports it.
+func regionVolume(described ec2types.Volume, byInstance map[string]string, remote map[string]dockerEngine) (volume, error) {
+	return attachmentOf(described, byInstance), refuseRemoteAttachment(described, remote)
+}
+
+// refuseRemoteAttachment fails a volume attached to an instance of a remote zone, other than
+// the instance's root volume, instead of leaving it attached in EC2 and missing on the node.
+func refuseRemoteAttachment(described ec2types.Volume, remote map[string]dockerEngine) error {
+	for _, attachment := range described.Attachments {
+		if aws.ToBool(attachment.DeleteOnTermination) {
+			continue
+		}
+		if engine, ok := remote[aws.ToString(attachment.InstanceId)]; ok {
+			return fmt.Errorf("volume %s is attached to instance %s, whose node runs on %s: EBS volumes are loop devices of this host and reach only its own nodes", aws.ToString(described.VolumeId), aws.ToString(attachment.InstanceId), engine)
+		}
+	}
+	return nil
 }
 
 // attachmentOf reads a volume and the node it is attached to. The root volume of an instance
