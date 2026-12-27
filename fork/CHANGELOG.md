@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-27
+
 ### Added
 
 - `eks-provisioner --zone-docker-hosts <file>` runs the node containers of the Availability Zones the file names on other machines' Docker engines (`ssh://` or `tcp://`), one machine per zone, with that machine's VPC network made by the provisioner at the zone's own gateway and address block. The machines join the bridges themselves at layer 2, so the instances keep their EC2 addresses and reach the emulator and the control planes on this host. Every pass removes the remote node containers of clusters that are gone, each pass probes every remote engine once with a 30 second limit, and an engine that does not answer leaves its zone alone for the pass while the other zones go on. A volume attached to one of their instances is refused and keeps its data, since volumes are this host's loop devices (#85)
@@ -186,7 +188,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.2...v0.5.3
