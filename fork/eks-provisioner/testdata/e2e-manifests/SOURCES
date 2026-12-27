@@ -1,0 +1,15 @@
+The files of this directory are copied unchanged from their upstream releases, for the EBS
+part of the provisioner's end to end test (e2e-volumes.sh), so the run reads nothing from
+GitHub's raw or pages hosts. Both projects are Apache-2.0; their licenses and notices are in the
+repositories below. To move to another release, replace every file and every line here.
+
+kubernetes-csi/external-snapshotter, tag v8.7.1 (commit 9aea5b81a82aa262567bb4345c1caf2510d026dc)
+  client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml
+  client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml
+  client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml
+  deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml
+  deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml
+
+kubernetes-sigs/aws-ebs-csi-driver, Helm chart 2.70.0
+  aws-ebs-csi-driver-2.70.0.tgz, sha256 1e775141a78e546d6f80cc445de1dd1eeafaad9e9a4ecd4d0287ad0d18bc9dd1,
+  the digest of https://kubernetes-sigs.github.io/aws-ebs-csi-driver/index.yaml
