@@ -7,6 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Changed
+
+- `fork/eks-provisioner` hands every pod the emulator's CA through the pod's own annotation `eks-provisioner.aws-emulator.internal/ca-pem` and a downward API volume at `/etc/aws-emulator`, and adds it to what the image trusts: `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` name the CA, and `SSL_CERT_DIR` lists the CA's directory before `/etc/ssl/certs` and `/etc/pki/tls/certs`. `SSL_CERT_FILE` is no longer set, so a pod trusts its image's roots as on Amazon EKS, and `ca-bundle.pem` is gone (#99)
+
+### Removed
+
+- The `--system-roots` flag of `fork/eks-provisioner`: pods no longer get a copy of the host's public roots (#99)
+
+### Fixed
+
+- A pod starts in a namespace where an admission webhook lets only one controller create objects. The endpoint webhook created a ConfigMap with the CA in the pod's namespace, that webhook refused the create, and every pod there was refused with it. The endpoint webhook now creates nothing, and a pod whose annotations the CA would push past the API server's limit is refused with a message that names the limit (#99)
+
 ## [0.5.8] - 2026-12-28
 
 ### Fixed

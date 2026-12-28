@@ -73,8 +73,9 @@ func TestTheEndpointWebhookIsTheProvisionersAndRefusesPodsWhenItIsDown(t *testin
 	if webhook.FailurePolicy == nil || *webhook.FailurePolicy != admissionregistrationv1.Fail {
 		t.Errorf("failurePolicy is %v, want Fail", webhook.FailurePolicy)
 	}
-	if webhook.SideEffects == nil || *webhook.SideEffects != admissionregistrationv1.SideEffectClassNoneOnDryRun {
-		t.Errorf("sideEffects is %v, want NoneOnDryRun", webhook.SideEffects)
+	// The webhook only patches the pod: it creates nothing, so it has no side effect.
+	if webhook.SideEffects == nil || *webhook.SideEffects != admissionregistrationv1.SideEffectClassNone {
+		t.Errorf("sideEffects is %v, want None", webhook.SideEffects)
 	}
 }
 
