@@ -7,11 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
-## [0.5.7] - 2026-12-28
+## [0.5.8] - 2026-12-28
 
 ### Fixed
 
 - A node container on a zone Docker host joins its cluster: the provisioner serves a VPC resolver at the VPC's gateway, port 53 over UDP and TCP, which answers the name of every container on the VPC's network, on whichever engine runs it, and asks the host's resolvers everything else. Each zone host's node container is started with it as its DNS server, so the embedded DNS there asks it for the names its own engine does not run. Before, those nodes knew only their host's containers: `kubeadm join` failed on the lookup of the control plane's name with `server misbehaving`, and the node never joined (#95)
+
+## [0.5.7] - 2026-12-28
+
+### Fixed
+
 - EC2 models us-east-1 with the six Availability Zones AWS reports for it, `us-east-1a` to `us-east-1f`, with the zone ids `use1-az1`, `use1-az2`, `use1-az4`, `use1-az6`, `use1-az3` and `use1-az5`, and a default subnet in each. The restricted zone is `us-east-1e`, which offers only the 69 instance types AWS offers there, and a launch of any other type there is refused with `Unsupported` and AWS's sentence. Before, us-east-1 had three zones and its last one, `us-east-1c`, refused every current-generation type, so a node group of `t3.large` over `us-east-1a`, `us-east-1b` and `us-east-1c` launched no node. Other Regions keep three zones with the last one restricted (#90)
 
 ## [0.5.6] - 2026-12-27
@@ -195,7 +200,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.8...HEAD
+[0.5.8]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...v0.5.5
