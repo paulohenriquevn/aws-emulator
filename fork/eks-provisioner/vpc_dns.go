@@ -117,9 +117,9 @@ func (r *vpcResolver) servePackets(ctx context.Context, conn net.PacketConn) {
 		}
 		query := append([]byte(nil), buf[:n]...)
 		go func() {
-			reply, err := r.answer(ctx, query, "udp")
+			reply, err := r.reply(ctx, query, "udp")
 			if err != nil {
-				r.log.Warn("the VPC resolver did not answer a query", "network", r.network, "error", err)
+				r.log.Warn("the VPC resolver dropped a query it could not parse", "network", r.network, "error", err)
 				return
 			}
 			if _, err := conn.WriteTo(reply, from); err != nil {
@@ -149,15 +149,48 @@ func (r *vpcResolver) serveStream(ctx context.Context, listener net.Listener) {
 			if _, err := io.ReadFull(conn, query); err != nil {
 				return
 			}
-			reply, err := r.answer(ctx, query, "tcp")
+			reply, err := r.reply(ctx, query, "tcp")
 			if err != nil {
-				r.log.Warn("the VPC resolver did not answer a query", "network", r.network, "error", err)
+				r.log.Warn("the VPC resolver dropped a query it could not parse", "network", r.network, "error", err)
 				return
 			}
 			binary.BigEndian.PutUint16(size[:], uint16(len(reply)))
 			_, _ = conn.Write(append(size[:], reply...))
 		}()
 	}
+}
+
+// reply is answer's reply to query or, when it has none, a server failure, which the client
+// hears at once instead of waiting out its timeout. Only a query that does not parse gets
+// no reply.
+func (r *vpcResolver) reply(ctx context.Context, query []byte, network string) ([]byte, error) {
+	reply, err := r.answer(ctx, query, network)
+	if err == nil {
+		return reply, nil
+	}
+	r.log.Warn("the VPC resolver answers a server failure", "network", r.network, "error", err)
+	return serverFailure(query)
+}
+
+// serverFailure is the SERVFAIL reply to query, with its id and question.
+func serverFailure(query []byte) ([]byte, error) {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(query)
+	if err != nil {
+		return nil, fmt.Errorf("parsing a query: %w", err)
+	}
+	question, err := parser.Question()
+	if err != nil {
+		return nil, fmt.Errorf("parsing a query's question: %w", err)
+	}
+	reply := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RecursionDesired: header.RecursionDesired, RecursionAvailable: true, RCode: dnsmessage.RCodeServerFailure})
+	if err := reply.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := reply.Question(question); err != nil {
+		return nil, err
+	}
+	return reply.Finish()
 }
 
 // answer is the reply to query: the address of a container of the VPC, or the upstream's
@@ -176,8 +209,8 @@ func (r *vpcResolver) answer(ctx context.Context, query []byte, network string) 
 	if question.Class == dnsmessage.ClassINET && !strings.Contains(name, ".") {
 		addr, found, err := r.lookup(ctx, name)
 		if err != nil {
-			// The engines did not answer: the name may still be a container, so say nothing
-			// rather than a wrong NXDOMAIN, and the client retries.
+			// The engines did not answer: the name may still be a container, so a server
+			// failure rather than a wrong NXDOMAIN, and the client asks again.
 			return nil, err
 		}
 		if found {
