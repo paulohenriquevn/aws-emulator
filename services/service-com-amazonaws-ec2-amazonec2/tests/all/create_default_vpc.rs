@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ec2::state::{
-    is_catalog_region, ComAmazonawsEc2Amazonec2State as Ec2State, AVAILABILITY_ZONES_PER_REGION,
+    is_catalog_region, ComAmazonawsEc2Amazonec2State as Ec2State, DEFAULT_AVAILABILITY_ZONES_PER_REGION,
     DEFAULT_VPC_ALREADY_EXISTS, DEFAULT_VPC_CIDR_BLOCK,
 };
 use service_com_amazonaws_ec2_amazonec2 as ec2;
@@ -33,6 +33,16 @@ use smithy_server_runtime::MultiServiceRouter;
 
 use super::ec2_query::{element, elements, error_code, error_message, filters, indexed};
 use super::wire::{is_long_id, member, param, Param};
+
+/// How many Availability Zones `region` reports: the six AWS reported for us-east-1, which
+/// the emulator holds a record of, and the default count for every other Region.
+fn expected_zone_count(region: &str) -> usize {
+    if region == "us-east-1" {
+        6
+    } else {
+        DEFAULT_AVAILABILITY_ZONES_PER_REGION
+    }
+}
 
 /// The Regions the tables below are over: Regions of three partitions, including the one the
 /// store is constructed for (`us-east-1`).
@@ -287,7 +297,7 @@ async fn create_default_vpc_creates_the_regions_network_after_the_previous_one_w
         let zones = zone_names(case, &router, region).await;
         assert_eq!(
             zones.len(),
-            AVAILABILITY_ZONES_PER_REGION,
+            expected_zone_count(region),
             "case {case:?}: expected the Region's zones, got {zones:?}"
         );
         let deleted = delete_the_default_network(case, &router, region, &engine).await;
@@ -357,7 +367,7 @@ async fn create_default_vpc_creates_the_regions_network_after_the_previous_one_w
         let subnet_ids = elements(&subnets, "subnetId");
         assert_eq!(
             subnet_ids.len(),
-            AVAILABILITY_ZONES_PER_REGION,
+            expected_zone_count(region),
             "case {case:?}: expected one default subnet per zone, got {subnets}"
         );
         let subnet_zones: BTreeSet<String> = elements(&subnets, "availabilityZone")

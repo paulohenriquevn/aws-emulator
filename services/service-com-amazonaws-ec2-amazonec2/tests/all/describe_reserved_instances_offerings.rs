@@ -109,8 +109,9 @@ const M5_LARGE: &str = "m5.large";
 /// The same family at twice the size: twice the vCPUs and twice the memory.
 const M5_XLARGE: &str = "m5.xlarge";
 
-/// A PREVIOUS-generation instance type, which every zone of a Region offers — unlike a
-/// current-generation one, which the Region's last zone does not
+/// A PREVIOUS-generation instance type, which a different set of zones offers than a
+/// current-generation one: AWS offers neither in `us-east-1e`, and a Region with no record
+/// offers only the previous generations in its last zone
 /// (`crate::state::location_offers_instance_type`). Not cited by the issue this suite closes.
 const M1_SMALL: &str = "m1.small";
 
@@ -361,9 +362,9 @@ async fn expected_keys(
 /// it can be used × every offering class × every payment option × both terms, each entry
 /// carrying the members the service itself owns.
 ///
-/// Read for a CURRENT-generation type, whose last zone does not offer it, and for a PREVIOUS
-/// -generation one, which every zone offers — so the places are the zones that really offer the
-/// type rather than every zone of the Region.
+/// Read for a CURRENT-generation type and for a PREVIOUS-generation one, neither of which
+/// `us-east-1e` offers, so the places are the zones that really offer the type rather than
+/// every zone of the Region.
 #[tokio::test]
 async fn the_catalog_is_every_place_class_payment_option_and_term() {
     let (router, _engine) = super::ec2_query::emulator();

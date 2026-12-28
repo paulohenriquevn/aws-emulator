@@ -583,13 +583,15 @@ pub struct ReservationRecord {
     pub instance_ids: Vec<String>,
 }
 
-/// How many Availability Zones a Region reports.
+/// How many Availability Zones a Region reports when this emulator holds no record of its
+/// real zones.
 ///
 /// AWS gives a standard Region at least three Availability Zones; the exact count
 /// varies by Region and the zone-name -> zone-id mapping varies by account, neither of
-/// which a request carries, so every Region here reports exactly that guaranteed
-/// minimum with a stable name -> id mapping.
-pub const AVAILABILITY_ZONES_PER_REGION: usize = 3;
+/// which a request carries. A Region whose zones were read from AWS is reported as recorded
+/// ([`crate::state::availability_zones_in_region`]); every other Region reports exactly that
+/// guaranteed minimum with a stable name -> id mapping.
+pub const DEFAULT_AVAILABILITY_ZONES_PER_REGION: usize = 3;
 
 /// `AvailabilityZone$ZoneType` for an Availability Zone, as opposed to a Local Zone or
 /// a Wavelength Zone. From the member's own doc ("Valid values:

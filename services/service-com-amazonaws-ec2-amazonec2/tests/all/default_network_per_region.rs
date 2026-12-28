@@ -22,12 +22,22 @@
 
 use ec2::state::{
     availability_zones_in_region, is_catalog_region, ComAmazonawsEc2Amazonec2State as Ec2State,
-    SubnetSpec, AVAILABILITY_ZONES_PER_REGION, DEFAULT_VPC_CIDR_BLOCK, SUBNET_STATE_AVAILABLE,
+    SubnetSpec, DEFAULT_AVAILABILITY_ZONES_PER_REGION, DEFAULT_VPC_CIDR_BLOCK, SUBNET_STATE_AVAILABLE,
 };
 use service_com_amazonaws_ec2_amazonec2 as ec2;
 use smithy_server_runtime::MultiServiceRouter;
 
 use super::ec2_query::{element, elements, filters, indexed};
+
+/// How many Availability Zones `region` reports: the six AWS reported for us-east-1, which
+/// the emulator holds a record of, and the default count for every other Region.
+fn expected_zone_count(region: &str) -> usize {
+    if region == "us-east-1" {
+        6
+    } else {
+        DEFAULT_AVAILABILITY_ZONES_PER_REGION
+    }
+}
 
 /// The Regions each test is a table over: Regions of three partitions, of differing zone-id
 /// prefixes and differing code shapes, including the one the store is constructed for
@@ -140,7 +150,7 @@ async fn every_region_reports_one_default_subnet_per_zone_of_that_region() {
         let zones = availability_zones_in_region(region);
         assert_eq!(
             zones.len(),
-            AVAILABILITY_ZONES_PER_REGION,
+            expected_zone_count(region),
             "case {region:?}: expected the Region's zone count, got {zones:?}"
         );
 
@@ -250,7 +260,7 @@ async fn no_two_regions_share_the_default_network() {
         let subnet_ids = subnets_of(&router, region).await;
         assert_eq!(
             subnet_ids.len(),
-            AVAILABILITY_ZONES_PER_REGION,
+            expected_zone_count(region),
             "case {region:?}: expected one default subnet per zone, got {subnet_ids:?}"
         );
         networks.push((region, vpc_id, subnet_ids));

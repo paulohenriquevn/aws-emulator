@@ -867,26 +867,97 @@ impl AvailabilityZoneRecord {
     }
 }
 
+/// The Availability Zones of a Region as AWS reported them, for a Region this emulator holds
+/// a record of.
+///
+/// AWS does not publish a Region's zone count, its name -> id mapping, or which zone lacks
+/// which instance types in any document a request or the model carries, so a Region is
+/// recorded here only from what AWS itself answered, with the date it was read. A Region with no record keeps the derived layout
+/// ([`DEFAULT_AVAILABILITY_ZONES_PER_REGION`] zones, the last one restricted).
+struct RecordedRegionZones {
+    region: &'static str,
+    /// The number `n` of each zone's id `<prefix>-az<n>`, in zone-letter order: entry 0 is
+    /// zone `a`.
+    zone_id_numbers: &'static [u8],
+    /// The zone, by letter index, whose instance type offerings are recorded, and those
+    /// offerings. Every other zone of the Region offers the whole catalog.
+    restricted_zone: Option<(usize, &'static [&'static str])>,
+}
+
+/// The Regions whose zones were read from AWS.
+///
+/// us-east-1, read on 2026-12-28 in one account with `DescribeAvailabilityZones` and
+/// `DescribeInstanceTypeOfferings`: six zones, a to f, mapped to `use1-az1`, `use1-az2`,
+/// `use1-az4`, `use1-az6`, `use1-az3` and `use1-az5`. The zone `us-east-1e` (`use1-az3`)
+/// offers 69 instance types, [`US_EAST_1E_INSTANCE_TYPES`], where each other zone offers
+/// between 986 and 1404. Those five zones are reported as offering the whole catalog, so
+/// the smaller differences between them are not modelled.
+const RECORDED_REGION_ZONES: &[RecordedRegionZones] = &[RecordedRegionZones {
+    region: "us-east-1",
+    zone_id_numbers: &[1, 2, 4, 6, 3, 5],
+    restricted_zone: Some((4, US_EAST_1E_INSTANCE_TYPES)),
+}];
+
+/// Every instance type `DescribeInstanceTypeOfferings` reported for `us-east-1e` (and, named
+/// by id, for `use1-az3`) on 2026-12-28. A type of this list the model's `InstanceType` enum
+/// does not declare is offered nowhere here, like every type outside the catalog.
+const US_EAST_1E_INSTANCE_TYPES: &[&str] = &[
+    "c3.2xlarge", "c3.4xlarge", "c3.8xlarge", "c3.large", "c3.xlarge",
+    "c4.2xlarge", "c4.4xlarge", "c4.8xlarge", "c4.large", "c4.xlarge",
+    "d2.2xlarge", "d2.4xlarge", "d2.8xlarge", "d2.xlarge",
+    "f2.12xlarge", "f2.48xlarge",
+    "i2.2xlarge", "i2.4xlarge", "i2.8xlarge", "i2.xlarge",
+    "i3.16xlarge", "i3.2xlarge", "i3.4xlarge", "i3.8xlarge", "i3.large", "i3.xlarge",
+    "i4i.12xlarge", "i4i.16xlarge", "i4i.24xlarge", "i4i.2xlarge", "i4i.32xlarge",
+    "i4i.4xlarge", "i4i.8xlarge", "i4i.large", "i4i.metal", "i4i.xlarge",
+    "m3.2xlarge", "m3.large", "m3.medium", "m3.xlarge",
+    "m4.10xlarge", "m4.16xlarge", "m4.2xlarge", "m4.4xlarge", "m4.large", "m4.xlarge",
+    "p5.48xlarge", "p5.4xlarge", "p5e.48xlarge",
+    "r3.2xlarge", "r3.4xlarge", "r3.8xlarge", "r3.large", "r3.xlarge",
+    "r4.16xlarge", "r4.2xlarge", "r4.4xlarge", "r4.8xlarge", "r4.large", "r4.xlarge",
+    "t2.2xlarge", "t2.large", "t2.medium", "t2.micro", "t2.nano", "t2.small", "t2.xlarge",
+    "x1.16xlarge", "x1.32xlarge",
+];
+
+/// The record of `region`'s zones, when this emulator holds one.
+fn recorded_region_zones(region: &str) -> Option<&'static RecordedRegionZones> {
+    RECORDED_REGION_ZONES
+        .iter()
+        .find(|recorded| recorded.region == region)
+}
+
 /// The Availability Zones Region `region` has.
 ///
 /// Zone `n` (counting from 1) is named `<region><letter>` with the letters running
-/// from `a` — `us-east-1a` — and carries the zone id `<prefix>-az<n>` built from
-/// [`zone_id_prefix`]; both forms are the ones the operation's `Filters` doc gives
-/// for the `zone-name` and `zone-id` filters. Every zone is an
+/// from `a` (`us-east-1a`). A Region recorded in [`RECORDED_REGION_ZONES`] has the zone
+/// count and the zone ids AWS reported for it; any other Region has
+/// [`DEFAULT_AVAILABILITY_ZONES_PER_REGION`] zones, zone `n` carrying the id `<prefix>-az<n>`.
+/// Both forms are built from [`zone_id_prefix`] and are the ones the operation's `Filters`
+/// doc gives for the `zone-name` and `zone-id` filters. Every zone is an
 /// `availability-zone`, which is `opt-in-not-required`, so it is reported whether or
 /// not the request sets `AllAvailabilityZones`.
 pub fn availability_zones_in_region(region: &str) -> Vec<AvailabilityZoneRecord> {
     let prefix = zone_id_prefix(region);
     let display = region_display(region);
-    (0..AVAILABILITY_ZONES_PER_REGION)
-        .map(|index| {
+    let zone_id_numbers: Vec<usize> = match recorded_region_zones(region) {
+        Some(recorded) => recorded
+            .zone_id_numbers
+            .iter()
+            .map(|number| usize::from(*number))
+            .collect(),
+        None => (1..=DEFAULT_AVAILABILITY_ZONES_PER_REGION).collect(),
+    };
+    zone_id_numbers
+        .into_iter()
+        .enumerate()
+        .map(|(index, zone_id_number)| {
             let letter = char::from(b'a' + u8::try_from(index).unwrap_or(0));
             // The model's `group-name` filter doc gives the zone group of an
             // Availability Zone as `<region>-zg-1` (its example: `us-east-1-zg-1`).
             let group_name = format!("{region}-zg-1");
             AvailabilityZoneRecord {
                 zone_name: format!("{region}{letter}"),
-                zone_id: format!("{prefix}-az{}", index + 1),
+                zone_id: format!("{prefix}-az{zone_id_number}"),
                 region_name: region.to_string(),
                 group_long_name: zone_group_long_name(region, &group_name),
                 group_name,
@@ -1138,14 +1209,14 @@ pub const LOCATION_TYPE_AVAILABILITY_ZONE_ID: &str = "availability-zone-id";
 /// that lacks the requested type is refused `Unsupported` and a capacity-aware client
 /// enumerates offerings to choose a zone.
 ///
-/// WHICH zone lacks which type is per-account, per-Region data neither the model nor a
-/// request carries, so where the boundary falls is CHOSEN and derived, not invented per
-/// call: a Region's LAST Availability Zone in zone order does not offer the
+/// WHICH zone lacks which type is per-Region data neither the model nor a request carries.
+/// For a Region recorded in [`RECORDED_REGION_ZONES`] it is the record: its restricted zone
+/// offers exactly the instance types AWS reported there, and every other zone offers the
+/// whole catalog. For any other Region the boundary is CHOSEN and derived, not invented per
+/// call: the Region's LAST Availability Zone in zone order does not offer the
 /// CURRENT-generation instance types ([`InstanceTypeName::current_generation`], which reads
 /// AWS's own "Previous generation instances" list), while every other zone of the Region
-/// offers the whole catalog. So the offerings of a Region are a strict subset relation
-/// between its zones, the newest families being the ones a zone can lack, and the previous
-/// generations — the ones every zone has had since it was built — are offered everywhere.
+/// offers the whole catalog.
 ///
 /// A whole REGION offers a type whenever any of its zones does, which every type satisfies,
 /// so a `region` location offers the whole catalog; a location kind that names no zone
@@ -1156,25 +1227,49 @@ pub fn location_offers_instance_type(
     location_type: &str,
     instance_type: &str,
 ) -> bool {
-    if unoffering_location(region, location_type).as_deref() != Some(location) {
+    let Some(restricted) = restricted_location(region, location_type) else {
+        return true;
+    };
+    if restricted.location != location {
         return true;
     }
-    InstanceTypeName::parse(instance_type).is_none_or(|name| !name.current_generation())
+    match restricted.offered {
+        Some(offered) => offered.iter().any(|offered_type| *offered_type == instance_type),
+        None => {
+            InstanceTypeName::parse(instance_type).is_none_or(|name| !name.current_generation())
+        }
+    }
 }
 
-/// The location of `region`'s LAST Availability Zone as `location_type` names it, or `None`
-/// when that kind of location names no single zone.
+/// The one Availability Zone of a Region whose offerings are narrowed, as a location of one
+/// kind names it.
+struct RestrictedLocation {
+    location: String,
+    /// The instance types AWS reported for the zone, or `None` for a Region with no record,
+    /// whose restricted zone offers the previous generations.
+    offered: Option<&'static [&'static str]>,
+}
+
+/// The restricted zone of `region` as `location_type` names it, or `None` when that kind of
+/// location names no single zone or the Region has no restricted zone.
 ///
 /// The ONE place the Region's offering boundary is placed, so [`location_offers_instance_type`]
 /// answers the same for a zone whether the request named it by name or by AZ ID.
-fn unoffering_location(region: &str, location_type: &str) -> Option<String> {
+fn restricted_location(region: &str, location_type: &str) -> Option<RestrictedLocation> {
     let zones = availability_zones_in_region(region);
-    let last = zones.last()?;
-    match location_type {
-        LOCATION_TYPE_AVAILABILITY_ZONE => Some(last.zone_name.clone()),
-        LOCATION_TYPE_AVAILABILITY_ZONE_ID => Some(last.zone_id.clone()),
-        _ => None,
-    }
+    let (zone, offered) = match recorded_region_zones(region) {
+        Some(recorded) => {
+            let (index, offered) = recorded.restricted_zone?;
+            (zones.get(index)?, Some(offered))
+        }
+        None => (zones.last()?, None),
+    };
+    let location = match location_type {
+        LOCATION_TYPE_AVAILABILITY_ZONE => zone.zone_name.clone(),
+        LOCATION_TYPE_AVAILABILITY_ZONE_ID => zone.zone_id.clone(),
+        _ => return None,
+    };
+    Some(RestrictedLocation { location, offered })
 }
 
 /// Whether the Availability Zone named `zone_name` offers `instance_type`.
