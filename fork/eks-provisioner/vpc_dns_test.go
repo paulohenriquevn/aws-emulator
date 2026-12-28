@@ -65,7 +65,8 @@ func startResolver(t *testing.T, upstream []string) string {
 func TestANodeOnAZoneHostResolvesAContainerOfThisHost(t *testing.T) {
 	fakeEngines(t)
 	address := startResolver(t, nil)
-	got, err := lookupThrough(t, address, "eks-us-east-1-a-control-plane")
+	// The absolute name, as a node asks it: kind's resolv.conf has "search ." and ndots:0.
+	got, err := lookupThrough(t, address, "eks-us-east-1-a-control-plane.")
 	if err != nil {
 		t.Fatalf("the control plane does not resolve through the VPC resolver: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestANodeOnAZoneHostResolvesAContainerOfThisHost(t *testing.T) {
 func TestAContainerOfAZoneHostResolvesFromThisHost(t *testing.T) {
 	fakeEngines(t)
 	address := startResolver(t, nil)
-	got, err := lookupThrough(t, address, "eks-us-east-1-a-i-3")
+	got, err := lookupThrough(t, address, "eks-us-east-1-a-i-3.")
 	if err != nil || !slices.Equal(got, []string{"10.40.160.4"}) {
 		t.Errorf("the zone host's node resolves to %v, %v, not 10.40.160.4", got, err)
 	}
@@ -87,9 +88,44 @@ func TestANameOutsideTheVpcIsAskedOfTheHostsResolver(t *testing.T) {
 	upstream := fakeUpstream(t, "github.com.", netip.MustParseAddr("140.82.112.3"))
 	fakeEngines(t)
 	address := startResolver(t, []string{upstream})
-	got, err := lookupThrough(t, address, "github.com")
+	got, err := lookupThrough(t, address, "github.com.")
 	if err != nil || !slices.Equal(got, []string{"140.82.112.3"}) {
 		t.Errorf("github.com resolves to %v, %v through the VPC resolver, not the upstream's answer", got, err)
+	}
+}
+
+func TestAQueryTheResolverCannotAnswerGetsServerFailureAtOnce(t *testing.T) {
+	fakeEngines(t)
+	// No upstream answers: the client must hear so at once, not wait out its timeout.
+	address := startResolver(t, nil)
+	query := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 7, RecursionDesired: true})
+	_ = query.StartQuestions()
+	_ = query.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.org."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+	packet, err := query.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("udp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 512)
+	n, err := conn.Read(reply)
+	if err != nil {
+		t.Fatalf("no reply within 2 seconds: %v", err)
+	}
+	var parser dnsmessage.Parser
+	header, err := parser.Start(reply[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.ID != 7 || header.RCode != dnsmessage.RCodeServerFailure {
+		t.Errorf("the reply is id %d rcode %v, not id 7 SERVFAIL", header.ID, header.RCode)
 	}
 }
 
