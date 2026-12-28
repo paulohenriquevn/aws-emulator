@@ -484,15 +484,16 @@ pub fn spot_placement_scores(
     instance_type_count: usize,
     single_availability_zone: bool,
 ) -> Vec<SpotPlacementScoreRecord> {
+    // One multiplier for every Region, whatever its zone count, because this emulator holds
+    // no per-location capacity data and a request scores the same in every location it
+    // reports.
+    let per_zone_capacity = capacity
+        .saturating_mul(u64::try_from(DEFAULT_AVAILABILITY_ZONES_PER_REGION).unwrap_or(1));
     let mut scored: Vec<SpotPlacementScoreRecord> = regions
         .iter()
         .flat_map(|region| {
             if single_availability_zone {
-                let zones = availability_zones_in_region(region);
-                // The capacity the Region's zones would share, carried by one of them.
-                let per_zone_capacity =
-                    capacity.saturating_mul(u64::try_from(zones.len()).unwrap_or(1));
-                zones
+                availability_zones_in_region(region)
                     .into_iter()
                     .map(|zone| SpotPlacementScoreRecord {
                         region: region.clone(),
