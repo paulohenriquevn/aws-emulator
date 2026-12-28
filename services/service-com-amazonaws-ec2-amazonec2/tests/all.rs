@@ -1015,6 +1015,9 @@ mod instance_sql_ha_states;
 mod instance_sql_ha_history_states;
 #[path = "all/instance_type_offerings.rs"]
 mod instance_type_offerings;
+// us-east-1 reports the zones AWS reports for it, and restricts the zone AWS restricts.
+#[path = "all/us_east_1_zones.rs"]
+mod us_east_1_zones;
 #[path = "all/instance_types.rs"]
 mod instance_types;
 // Associating an ASN brought to IPAM with a BYOIP address range IPAM manages.
