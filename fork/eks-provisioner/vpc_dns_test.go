@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,20 @@ func lookupThrough(t *testing.T, address, name string) ([]string, error) {
 	return resolver.LookupHost(ctx, name)
 }
 
+// fakeEngines answers the Docker CLI like vpcNetworkContainers and, unlike fakeDocker, can
+// be called from the resolver's goroutines at once.
+func fakeEngines(t *testing.T) {
+	t.Helper()
+	var mu sync.Mutex
+	previous := runDocker
+	runDocker = func(_ context.Context, _ string, _ bool, args []string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return vpcNetworkContainers(args)
+	}
+	t.Cleanup(func() { runDocker = previous })
+}
+
 func startResolver(t *testing.T, upstream []string) string {
 	t.Helper()
 	zones := mustZones(t, remoteZones)
@@ -48,7 +63,7 @@ func startResolver(t *testing.T, upstream []string) string {
 }
 
 func TestANodeOnAZoneHostResolvesAContainerOfThisHost(t *testing.T) {
-	fakeDocker(t, vpcNetworkContainers)
+	fakeEngines(t)
 	address := startResolver(t, nil)
 	got, err := lookupThrough(t, address, "eks-us-east-1-a-control-plane")
 	if err != nil {
@@ -60,7 +75,7 @@ func TestANodeOnAZoneHostResolvesAContainerOfThisHost(t *testing.T) {
 }
 
 func TestAContainerOfAZoneHostResolvesFromThisHost(t *testing.T) {
-	fakeDocker(t, vpcNetworkContainers)
+	fakeEngines(t)
 	address := startResolver(t, nil)
 	got, err := lookupThrough(t, address, "eks-us-east-1-a-i-3")
 	if err != nil || !slices.Equal(got, []string{"10.40.160.4"}) {
@@ -70,7 +85,7 @@ func TestAContainerOfAZoneHostResolvesFromThisHost(t *testing.T) {
 
 func TestANameOutsideTheVpcIsAskedOfTheHostsResolver(t *testing.T) {
 	upstream := fakeUpstream(t, "github.com.", netip.MustParseAddr("140.82.112.3"))
-	fakeDocker(t, vpcNetworkContainers)
+	fakeEngines(t)
 	address := startResolver(t, []string{upstream})
 	got, err := lookupThrough(t, address, "github.com")
 	if err != nil || !slices.Equal(got, []string{"140.82.112.3"}) {

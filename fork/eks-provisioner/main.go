@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -68,6 +69,13 @@ type provisioner struct {
 	vpcNetworkMTU int
 	// enginesDown are the remote engines that did not answer this pass's probe.
 	enginesDown map[dockerEngine]error
+	// resolvers are the VPC resolvers this run serves, by VPC network, for the VPCs that
+	// have node containers on a zone host (vpc_dns.go).
+	resolvers map[string]*vpcResolver
+	// resolversMu guards resolvers.
+	resolversMu sync.Mutex
+	// serveCtx is the context the resolvers serve under, the run's own.
+	serveCtx context.Context
 }
 
 // engineProbeTimeout bounds the one probe of a remote engine each pass, so an engine that
@@ -192,7 +200,10 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneD
 		zones:           zones,
 		vpcNetworkMTU:   vpcNetworkMTU,
 		pullsConfigured: map[string]bool{},
+		resolvers:       map[string]*vpcResolver{},
+		serveCtx:        ctx,
 	}
+	defer p.closeResolvers()
 	served := make(chan error, 1)
 	go func() { served <- p.listen(ctx, listen, logger) }()
 

@@ -284,7 +284,7 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 		return fmt.Errorf("control plane %s is on no network", controlPlane)
 	}
 	engine := p.zones.engineFor(instance.Zone)
-	network, err := p.nodeNetwork(ctx, region, name, engine, instance.Zone, fields[0])
+	network, dns, err := p.nodeNetwork(ctx, region, name, engine, instance.Zone, fields[0])
 	if err != nil {
 		return err
 	}
@@ -294,13 +294,7 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 	}
 	node := nodeContainer{name: kind + "-" + instance.ID, engine: engine}
 	p.log.Info("joining an instance", "cluster", name, "instance", instance.ID, "address", instance.Address, "nodegroup", instance.Nodegroup, "zone", instance.Zone, "engine", engine.String())
-	_, err = dockerOn(ctx, engine, "run", "-d", "--name", node.name, "--hostname", instance.Hostname,
-		"--privileged", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
-		"--tmpfs", "/tmp", "--tmpfs", "/run", "--volume", "/var", "--volume", "/lib/modules:/lib/modules:ro",
-		"--cgroupns=private", "--restart=on-failure:1", "--init=false",
-		"--network", network, "--ip", instance.Address,
-		"--label", "io.x-k8s.kind.cluster="+kind, "--label", "io.x-k8s.kind.role=worker", "--label", instanceLabel+"="+instance.ID,
-		"--tty", image)
+	_, err = dockerOn(ctx, engine, nodeRunArgs(node, instance, network, dns, kind, image)...)
 	if err != nil {
 		return err
 	}
@@ -322,48 +316,57 @@ func (p *provisioner) joinInstance(ctx context.Context, region, name string, ins
 
 // nodeNetwork is the network a node container of zone joins on engine: the control plane's
 // own on the local engine, and on a remote one the same VPC's network, made there with the
-// zone's gateway and block and the local network's MTU.
-func (p *provisioner) nodeNetwork(ctx context.Context, region, name string, engine dockerEngine, zone, local string) (string, error) {
+// zone's gateway and block and the local network's MTU. For a remote engine it also gives
+// the address of the VPC resolver the node asks for names its engine does not run.
+func (p *provisioner) nodeNetwork(ctx context.Context, region, name string, engine dockerEngine, zone, local string) (string, netip.Addr, error) {
 	if !engine.remote() {
-		return local, nil
+		return local, netip.Addr{}, nil
 	}
 	described, err := p.eks(region).DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String(name)})
 	if err != nil {
-		return "", fmt.Errorf("describing cluster %s: %w", name, err)
+		return "", netip.Addr{}, fmt.Errorf("describing cluster %s: %w", name, err)
 	}
 	vpcID := ""
 	if config := described.Cluster.ResourcesVpcConfig; config != nil {
 		vpcID = aws.ToString(config.VpcId)
 	}
 	if vpcID == "" {
-		return "", fmt.Errorf("cluster %s has no VPC, so zone %s cannot get its network on %s", name, zone, engine)
+		return "", netip.Addr{}, fmt.Errorf("cluster %s has no VPC, so zone %s cannot get its network on %s", name, zone, engine)
 	}
 	cidr, subnets, err := p.vpcLayout(ctx, region, vpcID)
 	if err != nil {
-		return "", err
+		return "", netip.Addr{}, err
 	}
 	// The block the local network really hands out from, which a subnet added later does
 	// not move.
 	ranges, err := docker(ctx, "network", "inspect", local, "--format", "{{range .IPAM.Config}}{{.IPRange}} {{end}}")
 	if err != nil {
-		return "", err
+		return "", netip.Addr{}, err
 	}
 	localRange, err := netip.ParsePrefix(strings.TrimSpace(ranges))
 	if err != nil {
-		return "", fmt.Errorf("network %s hands out addresses from %q, not one block, so no block is free for zone %s: %w", local, strings.TrimSpace(ranges), zone, err)
+		return "", netip.Addr{}, fmt.Errorf("network %s hands out addresses from %q, not one block, so no block is free for zone %s: %w", local, strings.TrimSpace(ranges), zone, err)
 	}
 	host := p.zones[zone]
 	if err := host.checkFits(zone, cidr, localRange, subnets); err != nil {
-		return "", err
+		return "", netip.Addr{}, err
 	}
 	mtu, err := networkMTU(ctx, local)
 	if err != nil {
-		return "", err
+		return "", netip.Addr{}, err
 	}
 	if mtu != p.vpcNetworkMTU {
-		return "", fmt.Errorf("network %s has MTU %d, not --vpc-network-mtu %d: a node of zone %s on %s would lose the packets the tunnel cannot carry; the network gets the MTU when the VPC's clusters are created again", local, mtu, p.vpcNetworkMTU, zone, engine)
+		return "", netip.Addr{}, fmt.Errorf("network %s has MTU %d, not --vpc-network-mtu %d: a node of zone %s on %s would lose the packets the tunnel cannot carry; the network gets the MTU when the VPC's clusters are created again", local, mtu, p.vpcNetworkMTU, zone, engine)
 	}
-	return remoteVPCNetwork(ctx, engine, vpcID, cidr, host, mtu)
+	network, err := remoteVPCNetwork(ctx, engine, vpcID, cidr, host, mtu)
+	if err != nil {
+		return "", netip.Addr{}, err
+	}
+	dns, err := p.ensureVPCResolver(local, gatewayOf(cidr))
+	if err != nil {
+		return "", netip.Addr{}, err
+	}
+	return network, dns, nil
 }
 
 func (p *provisioner) join(ctx context.Context, region, name string, node nodeContainer, controlPlane string, registration nodeRegistration) error {
@@ -474,4 +477,21 @@ func tagValue(tags []ec2types.Tag, key string) string {
 		}
 	}
 	return ""
+}
+
+// nodeRunArgs is the docker run of a node container. dns is the VPC resolver a node on a
+// zone host asks, and the zero address for a node here, whose engine already runs every
+// container of the VPC that is not on a zone host.
+func nodeRunArgs(node nodeContainer, instance nodeInstance, network string, dns netip.Addr, kind, image string) []string {
+	args := []string{"run", "-d", "--name", node.name, "--hostname", instance.Hostname,
+		"--privileged", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
+		"--tmpfs", "/tmp", "--tmpfs", "/run", "--volume", "/var", "--volume", "/lib/modules:/lib/modules:ro",
+		"--cgroupns=private", "--restart=on-failure:1", "--init=false",
+		"--network", network, "--ip", instance.Address}
+	if dns.IsValid() {
+		args = append(args, "--dns", dns.String())
+	}
+	return append(args,
+		"--label", "io.x-k8s.kind.cluster="+kind, "--label", "io.x-k8s.kind.role=worker", "--label", instanceLabel+"="+instance.ID,
+		"--tty", image)
 }
