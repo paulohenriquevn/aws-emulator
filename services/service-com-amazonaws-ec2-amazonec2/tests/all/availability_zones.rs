@@ -221,15 +221,23 @@ async fn each_region_reports_its_own_availability_zones() {
             "case {region:?}: expected 200, got {status} {body}"
         );
         let zones = zones(region, &body);
+        // us-east-1 reports the six zones and the zone ids AWS reported for it on 2026-12-28;
+        // a Region with no record reports three zones numbered in order.
+        let zone_id_numbers: &[u32] = if region == "us-east-1" {
+            &[1, 2, 4, 6, 3, 5]
+        } else {
+            &[1, 2, 3]
+        };
         assert_eq!(
             zones.len(),
-            3,
-            "case {region:?}: expected three zones, got {zones:?}"
+            zone_id_numbers.len(),
+            "case {region:?}: expected {} zones, got {zones:?}",
+            zone_id_numbers.len()
         );
-        for (index, zone) in zones.iter().enumerate() {
+        for ((index, zone), zone_id_number) in zones.iter().enumerate().zip(zone_id_numbers) {
             let letter = char::from(b'a' + index as u8);
             let expected_name = format!("{region}{letter}");
-            let expected_id = format!("{prefix}-az{}", index + 1);
+            let expected_id = format!("{prefix}-az{zone_id_number}");
             assert_eq!(
                 zone.name, expected_name,
                 "case {region:?}: expected zone {expected_name}, got {zone:?}"
@@ -325,7 +333,12 @@ async fn all_availability_zones_reports_the_same_opt_in_not_required_zones() {
 async fn zone_names_and_zone_ids_select_the_zones_they_name() {
     let router = emulator();
     let cases: [SelectorCase; 6] = [
-        ("neither selector", &[], &[], &["us-east-1a", "us-east-1b", "us-east-1c"]),
+        (
+            "neither selector",
+            &[],
+            &[],
+            &["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1e", "us-east-1f"],
+        ),
         ("one name", &["us-east-1b"], &[], &["us-east-1b"]),
         (
             "two names",
@@ -337,13 +350,13 @@ async fn zone_names_and_zone_ids_select_the_zones_they_name() {
         (
             "two ids",
             &[],
-            &["use1-az3", "use1-az1"],
+            &["use1-az4", "use1-az1"],
             &["us-east-1a", "us-east-1c"],
         ),
         (
             "a name and an id",
             &["us-east-1a"],
-            &["use1-az3"],
+            &["use1-az4"],
             &["us-east-1a", "us-east-1c"],
         ),
     ];
@@ -647,7 +660,7 @@ async fn a_dry_run_is_refused_with_dry_run_operation() {
     assert_eq!(status, 200, "case \"DryRun=false\": expected 200, got {status} {body}");
     assert_eq!(
         zone_names("DryRun=false", &body),
-        owned(&["us-east-1a", "us-east-1b", "us-east-1c"]),
+        owned(&["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1e", "us-east-1f"]),
         "case \"DryRun=false\": expected every zone of the Region, got {body}"
     );
 }
@@ -661,7 +674,7 @@ async fn a_dry_run_is_refused_with_dry_run_operation() {
 #[tokio::test]
 async fn describing_zones_does_not_change_what_a_later_caller_sees() {
     let router = emulator();
-    let expected = owned(&["us-east-1a", "us-east-1b", "us-east-1c"]);
+    let expected = owned(&["us-east-1a", "us-east-1b", "us-east-1c", "us-east-1d", "us-east-1e", "us-east-1f"]);
 
     let (_, first) = describe(&router, "us-east-1", &[]).await;
     assert_eq!(

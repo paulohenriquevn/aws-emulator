@@ -1122,6 +1122,10 @@ async fn a_create_is_refused_with_the_code_the_request_earns() {
 // The seeded store the filter and paging tables are written against
 // ---------------------------------------------------------------------------
 
+/// The store index of the one subnet the seed adds to its own VPC: it follows the default
+/// subnets, one per zone of us-east-1, which has six.
+const FIXTURE_SUBNET_INDEX: usize = 6;
+
 /// What one seeded interface is created with, beyond the ids the service mints itself.
 struct InterfaceFixture {
     /// The index into [`Seeded::subnet_ids`] of the subnet it sits in.
@@ -1179,14 +1183,14 @@ fn interface_fixtures() -> Vec<InterfaceFixture> {
             tags: Vec::new(),
         },
         InterfaceFixture {
-            subnet_index: 3,
+            subnet_index: FIXTURE_SUBNET_INDEX,
             description: "nat",
             interface_type: "efa",
             addresses: 1,
             tags: vec![tag("Name", "nat")],
         },
         InterfaceFixture {
-            subnet_index: 3,
+            subnet_index: FIXTURE_SUBNET_INDEX,
             description: "managed",
             interface_type: "interface",
             addresses: 1,
@@ -1250,7 +1254,7 @@ fn seed(engine: &engine::InMemoryEngine) -> Seeded {
                     })
             })
             .collect();
-        let group_id = if fixture.subnet_index == 3 {
+        let group_id = if fixture.subnet_index == FIXTURE_SUBNET_INDEX {
             fixture_group_id.clone()
         } else {
             default_group_id.clone()

@@ -538,6 +538,7 @@ upstream ships the fix.
 | EC2 | `CreateVolume` restores a completed snapshot, with its size, encryption state and KMS key (`src/ops/create_volume.rs`). The volume's data is not copied | not reported yet |
 | EC2 | Revoking an all-protocols rule that names a port range | aws/aws-emulator#46 |
 | EC2 | `DescribeTags` is implemented over the resources `CreateTags` tags (`src/ops/describe_tags.rs`, `src/state/tag_descriptions.rs`) | not reported yet |
+| EC2 | us-east-1 has the six Availability Zones and zone ids AWS reports, and `us-east-1e` (`use1-az3`) offers only the 69 instance types AWS offers there; other Regions keep three zones with the last one restricted (`src/state/instance_ids_and_instance_types.rs`) | not reported yet |
 | ACM | One DNS validation CNAME for a wildcard and its apex | aws/aws-emulator#536 |
 | SSM | EKS optimized AL2023 AMI parameters | aws/aws-emulator#535 |
 | TLS | The certificate covers `000000000000.localhost`, the host S3 Control dials | aws/aws-emulator#56 |

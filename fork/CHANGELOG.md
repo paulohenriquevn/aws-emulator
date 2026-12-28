@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+
+- EC2 models us-east-1 with the six Availability Zones AWS reports for it, `us-east-1a` to `us-east-1f`, with the zone ids `use1-az1`, `use1-az2`, `use1-az4`, `use1-az6`, `use1-az3` and `use1-az5`, and a default subnet in each. The restricted zone is `us-east-1e`, which offers only the 69 instance types AWS offers there, and a launch of any other type there is refused with `Unsupported` and AWS's sentence. Before, us-east-1 had three zones and its last one, `us-east-1c`, refused every current-generation type, so a node group of `t3.large` over `us-east-1a`, `us-east-1b` and `us-east-1c` launched no node. Other Regions keep three zones with the last one restricted (#90)
+
 ## [0.5.6] - 2026-12-27
 
 ### Added

@@ -63,7 +63,7 @@ const ZONE_B: &str = "us-east-1b";
 
 /// The zone id of a third zone of the Region, in the `<prefix>-az<n>` form
 /// `DescribeAvailabilityZones`'s `zone-id` filter documents.
-const ZONE_C_ID: &str = "use1-az3";
+const ZONE_C_ID: &str = "use1-az4";
 
 /// EC2's error code for a NAT gateway id the account holds no NAT gateway for.
 const NAT_GATEWAY_NOT_FOUND: &str = "NatGatewayNotFound";

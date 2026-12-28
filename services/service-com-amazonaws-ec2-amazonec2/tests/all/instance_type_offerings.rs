@@ -16,8 +16,9 @@
 //!    none, where the whole modelled `InstanceType` catalog is offered), its Availability
 //!    Zones for `availability-zone`, their AZ IDs for `availability-zone-id`, and nothing
 //!    for `outpost`, because no operation of this emulator creates an Outpost. Not every
-//!    zone offers every type — the Region's last zone offers only the previous generations
-//!    — which is why the describe reports per location at all. A `LocationType` outside the
+//!    zone offers every type (`us-east-1e` offers the 69 types AWS offers there, and the
+//!    last zone of a Region with no record offers only the previous generations), which is
+//!    why the describe reports per location at all. A `LocationType` outside the
 //!    modelled enum is refused.
 //! 2. `Filters` (`instance-type`, `location`) are ANDed with one another and ORed over
 //!    each filter's values, with EC2's `*` and `?` wildcards; a filter the operation
@@ -161,23 +162,46 @@ fn location_type(value: &str) -> Vec<(String, String)> {
 /// Instance types from the modelled `InstanceType` catalog
 /// (`smithy_query(query="shape",shape="InstanceType")`) used as the narrowing filter in
 /// the location tests. None of them is cited by the issue this suite closes, and they
-/// span four generations and three architectures — and every one of them is CURRENT
-/// generation, so the zones that offer them are the ones
-/// [`ZONES_OFFERING_CURRENT_GENERATION`] names.
-const CATALOG_SAMPLE: [&str; 4] = ["t2.nano", "m5.large", "c6g.medium", "r7iz.32xlarge"];
+/// span four generations and three architectures. Every one of them is CURRENT
+/// generation and absent from the 69 types AWS offers in `us-east-1e`, so the zones that
+/// offer them are the ones [`zones_offering_current_generation`] names.
+const CATALOG_SAMPLE: [&str; 4] = ["t3.nano", "m5.large", "c6g.medium", "r7iz.32xlarge"];
 
-/// The zone LETTERS of a Region that offer the current-generation instance types.
+/// The zones of `region` that offer the current-generation instance types of
+/// [`CATALOG_SAMPLE`], each as its name and its zone id.
 ///
 /// AWS does not offer every instance type in every Availability Zone, which is why a
-/// `LocationType` of `availability-zone` reports per zone at all; this emulator places that
-/// boundary at the LAST zone of a Region, which offers only the previous generations
-/// (`crate::state::location_offers_instance_type`). A Region here has three zones, so the
+/// `LocationType` of `availability-zone` reports per zone at all
+/// (`crate::state::location_offers_instance_type`). us-east-1 has the six zones AWS
+/// reports, and AWS offers none of the sample in `us-east-1e` (`use1-az3`). Any other
+/// Region here has three zones whose last one offers only the previous generations, so the
 /// current generation is offered in the first two.
-const ZONES_OFFERING_CURRENT_GENERATION: [&str; 2] = ["a", "b"];
-
-/// The AZ-ID indices matching [`ZONES_OFFERING_CURRENT_GENERATION`] — `<prefix>-az1` is the
-/// Region's first zone, so the two letters above are indices 1 and 2.
-const ZONE_IDS_OFFERING_CURRENT_GENERATION: [u32; 2] = [1, 2];
+fn zones_offering_current_generation(region: &str) -> Vec<(String, String)> {
+    let prefix = match region {
+        "us-east-1" => {
+            return [
+                ("us-east-1a", "use1-az1"),
+                ("us-east-1b", "use1-az2"),
+                ("us-east-1c", "use1-az4"),
+                ("us-east-1d", "use1-az6"),
+                ("us-east-1f", "use1-az5"),
+            ]
+            .iter()
+            .map(|(name, id)| ((*name).to_string(), (*id).to_string()))
+            .collect();
+        }
+        // The Region's zone-id prefix, as `DescribeAvailabilityZones` reports it:
+        // `ap-northeast-2` -> `apne2`, `eu-west-1` -> `euw1`.
+        "ap-northeast-2" => "apne2",
+        "eu-west-1" => "euw1",
+        other => panic!("no zone-id prefix pinned for {other:?}"),
+    };
+    ["a", "b"]
+        .iter()
+        .zip(1..)
+        .map(|(letter, index)| (format!("{region}{letter}"), format!("{prefix}-az{index}")))
+        .collect()
+}
 
 /// One row of the location-type table: the case name, the `LocationType` form fields the
 /// request carries, and the locations the Region is expected to report.
@@ -221,9 +245,9 @@ async fn each_location_type_reports_the_locations_of_its_own_kind() {
             "availability-zone",
             location_type("availability-zone"),
             |region| {
-                ZONES_OFFERING_CURRENT_GENERATION
-                    .iter()
-                    .map(|letter| format!("{region}{letter}"))
+                zones_offering_current_generation(region)
+                    .into_iter()
+                    .map(|(name, _)| name)
                     .collect()
             },
         ),
@@ -231,16 +255,9 @@ async fn each_location_type_reports_the_locations_of_its_own_kind() {
             "availability-zone-id",
             location_type("availability-zone-id"),
             |region| {
-                // The Region's zone-id prefix, as `DescribeAvailabilityZones` reports
-                // it: `us-east-1` -> `use1`, `ap-northeast-2` -> `apne2`.
-                let prefix = match region {
-                    "us-east-1" => "use1",
-                    "ap-northeast-2" => "apne2",
-                    other => panic!("no zone-id prefix pinned for {other:?}"),
-                };
-                ZONE_IDS_OFFERING_CURRENT_GENERATION
-                    .iter()
-                    .map(|index| format!("{prefix}-az{index}"))
+                zones_offering_current_generation(region)
+                    .into_iter()
+                    .map(|(_, id)| id)
                     .collect()
             },
         ),
@@ -386,16 +403,16 @@ async fn an_unknown_location_type_is_refused() {
 ///
 /// The LOCATIONS a row reports follow the per-zone offerings: a row narrowed to
 /// current-generation types only reports the zones
-/// [`ZONES_OFFERING_CURRENT_GENERATION`] names, while one whose wildcard also matches a
+/// [`zones_offering_current_generation`] names, while one whose wildcard also matches a
 /// previous-generation family reports every zone of the Region, the previous generations
 /// being offered everywhere.
 #[tokio::test]
 async fn filters_and_over_names_and_or_over_values() {
     let (router, _engine) = super::ec2_query::emulator();
     let region = "eu-west-1";
-    let current_generation_zones: BTreeSet<String> = ZONES_OFFERING_CURRENT_GENERATION
-        .iter()
-        .map(|letter| format!("{region}{letter}"))
+    let current_generation_zones: BTreeSet<String> = zones_offering_current_generation(region)
+        .into_iter()
+        .map(|(name, _)| name)
         .collect();
     let every_zone = owned(&["eu-west-1a", "eu-west-1b", "eu-west-1c"]);
     let catalog = ec2::ops::types::INSTANCE_TYPE_VALUES;
