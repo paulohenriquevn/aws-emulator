@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-28
+
 ### Fixed
 
 - EC2 models us-east-1 with the six Availability Zones AWS reports for it, `us-east-1a` to `us-east-1f`, with the zone ids `use1-az1`, `use1-az2`, `use1-az4`, `use1-az6`, `use1-az3` and `use1-az5`, and a default subnet in each. The restricted zone is `us-east-1e`, which offers only the 69 instance types AWS offers there, and a launch of any other type there is refused with `Unsupported` and AWS's sentence. Before, us-east-1 had three zones and its last one, `us-east-1c`, refused every current-generation type, so a node group of `t3.large` over `us-east-1a`, `us-east-1b` and `us-east-1c` launched no node. Other Regions keep three zones with the last one restricted (#90)
@@ -192,7 +194,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.3...v0.5.4
