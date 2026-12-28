@@ -153,7 +153,7 @@ fn seeded_specs() -> Vec<BlockSpec> {
         BlockSpec {
             ultraserver_type: Some("u-p5en-gb200x36"),
             availability_zone: "us-east-1c",
-            availability_zone_id: "use1-az3",
+            availability_zone_id: "use1-az4",
             capacity_reservation_ids: Vec::new(),
             start_hours: -2,
             end_hours: 2,
@@ -179,7 +179,7 @@ fn seeded_specs() -> Vec<BlockSpec> {
         BlockSpec {
             ultraserver_type: Some("u-p5en-gb200x36"),
             availability_zone: "us-east-1c",
-            availability_zone_id: "use1-az3",
+            availability_zone_id: "use1-az4",
             capacity_reservation_ids: vec!["cr-0000000000000000f"],
             start_hours: 48,
             end_hours: 72,
@@ -395,7 +395,7 @@ async fn every_stored_block_is_reported_with_its_members_and_a_later_write_is_vi
         .insert_capacity_block(CapacityBlockSpec {
             ultraserver_type: Some("u-p6e-gb200x72".to_string()),
             availability_zone: "us-east-1d".to_string(),
-            availability_zone_id: "use1-az4".to_string(),
+            availability_zone_id: "use1-az6".to_string(),
             capacity_reservation_ids: vec!["cr-00000000000000011".to_string()],
             start_date: hours_from(seeded.seeded_at, 1),
             end_date: hours_from(seeded.seeded_at, 2),

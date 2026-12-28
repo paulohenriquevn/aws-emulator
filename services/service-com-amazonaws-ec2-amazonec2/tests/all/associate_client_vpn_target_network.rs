@@ -522,7 +522,7 @@ async fn a_transit_gateway_endpoint_associates_an_availability_zone_in_either_sp
         (
             "a zone named by its id",
             "AvailabilityZoneId",
-            "use1-az3",
+            "use1-az4",
             "us-east-1c",
         ),
     ];

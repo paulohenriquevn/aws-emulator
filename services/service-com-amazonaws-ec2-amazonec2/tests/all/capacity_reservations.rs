@@ -226,7 +226,7 @@ fn create_cases() -> Vec<CreateCase> {
             instance_platform: "Red Hat Enterprise Linux",
             instance_count: 4,
             expected_zone: "us-east-1c",
-            expected_zone_id: "use1-az3",
+            expected_zone_id: "use1-az4",
             expected_state: "active",
             expected_tenancy: "default",
             expected_match_criteria: "open",
@@ -305,7 +305,7 @@ fn create_cases() -> Vec<CreateCase> {
             case: "future-dated at the far lead-time bound",
             extra: {
                 let mut extra = fields(&[
-                    ("AvailabilityZoneId", "use1-az3"),
+                    ("AvailabilityZoneId", "use1-az4"),
                     ("InstanceMatchCriteria", "targeted"),
                     ("DeliveryPreference", "incremental"),
                     ("CommitmentDuration", "604800"),
@@ -320,7 +320,7 @@ fn create_cases() -> Vec<CreateCase> {
             instance_platform: "Linux/UNIX",
             instance_count: 8,
             expected_zone: "us-east-1c",
-            expected_zone_id: "use1-az3",
+            expected_zone_id: "use1-az4",
             expected_state: "assessing",
             expected_tenancy: "default",
             expected_match_criteria: "targeted",

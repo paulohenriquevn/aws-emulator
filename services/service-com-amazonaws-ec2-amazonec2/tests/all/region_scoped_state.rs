@@ -39,9 +39,10 @@ const REGIONS: [&str; 3] = ["us-east-1", "us-west-2", "eu-west-1"];
 /// which Region holds it.
 const AMI: &str = "ami-0123456789abcdef0";
 
-/// A PREVIOUS-generation instance type, which every Availability Zone of a Region offers —
-/// AWS's "Previous generation instances" page is what classifies it
-/// (`ec2::state::offered_instance_types`).
+/// A PREVIOUS-generation instance type, which every Availability Zone of a Region offers
+/// but `us-east-1e`, where AWS does not offer it. AWS's "Previous generation instances" page
+/// is what classifies it (`ec2::state::offered_instance_types`). The launches here place it
+/// in a Region's first zone.
 const EVERYWHERE_TYPE: &str = "m1.small";
 
 /// One call that must succeed, as its body.
@@ -457,8 +458,9 @@ async fn an_instance_type_is_offered_in_some_zones_of_a_region_and_not_others() 
         ("t3.micro", false),
         ("m5.large", false),
         ("c6g.medium", false),
-        // Previous generation, offered in every zone.
-        (EVERYWHERE_TYPE, true),
+        // Previous generation and among the types AWS offers in `us-east-1e`, so offered
+        // in every zone.
+        ("r3.large", true),
         ("c3.large", true),
     ];
 
