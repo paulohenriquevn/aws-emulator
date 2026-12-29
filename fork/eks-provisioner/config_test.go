@@ -150,3 +150,19 @@ func TestAControlPlaneWithNoRecordedIssuerIsStale(t *testing.T) {
 		t.Fatal("a control plane of unknown origin was kept")
 	}
 }
+
+// Amazon EKS 1.34 turns on no beta feature gate, so neither may a cluster the provisioner
+// builds: a pod that started here only because of one would fail there.
+func TestTheClusterTurnsOnNoFeatureGate(t *testing.T) {
+	config := kindConfig(testSpec())
+	join := joinConfiguration(testRegistration(), "10.0.1.20:6443", "abcdef.0123456789abcdef", "sha256:00")
+
+	if len(config.FeatureGates) != 0 || len(config.RuntimeConfig) != 0 {
+		t.Errorf("the kind cluster sets feature gates %v and runtime config %v", config.FeatureGates, config.RuntimeConfig)
+	}
+	for _, text := range append(append([]string{}, config.Nodes[0].KubeadmConfigPatches...), join) {
+		if strings.Contains(text, "feature-gates") || strings.Contains(text, "runtime-config") {
+			t.Errorf("a kubeadm configuration sets feature gates:\n%s", text)
+		}
+	}
+}

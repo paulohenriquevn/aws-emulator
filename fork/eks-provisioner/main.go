@@ -120,20 +120,19 @@ func main() {
 	listen := flag.String("listen", ":9598", "address the token webhook listens on; the API servers dial the gateway of their VPC's bridge at this port")
 	interval := flag.Duration("interval", 5*time.Second, "time between two reconcile passes")
 	stsAliases := flag.String("sts-aliases", "", "comma-separated host:port names, besides AWS_ENDPOINT_URL's, that clients reach the same emulator by (localhost:9597 on the emulator's host); a token signed for one of them is accepted")
-	systemRoots := flag.String("system-roots", "", "PEM bundle of public roots that pods get with the emulator's CA (default: SSL_CERT_FILE, else the host's bundle)")
 	zoneDockerHosts := flag.String("zone-docker-hosts", "", "JSON file mapping Availability Zones to the remote Docker engines that run their node containers (zones.go); empty runs every node here")
 	vpcNetworkMTU := flag.Int("vpc-network-mtu", 0, "MTU of the VPC networks the provisioner creates; required with --zone-docker-hosts, set to what the tunnel between the hosts carries; 0 is Docker's default")
 	webhookImage := flag.String("pod-identity-webhook-image", envOr("POD_IDENTITY_WEBHOOK_IMAGE", defaultPodIdentityWebhookImage), "the amazon-eks-pod-identity-webhook image, pinned by digest; a copy of the default for a host ECR Public throttles")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*regions, *stateDir, *listen, *stsAliases, *systemRoots, *webhookImage, *zoneDockerHosts, *vpcNetworkMTU, *interval, logger); err != nil {
+	if err := run(*regions, *stateDir, *listen, *stsAliases, *webhookImage, *zoneDockerHosts, *vpcNetworkMTU, *interval, logger); err != nil {
 		logger.Error("eks-provisioner stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneDockerHosts string, vpcNetworkMTU int, interval time.Duration, logger *slog.Logger) error {
+func run(regions, stateDir, listen, stsAliases, webhookImage, zoneDockerHosts string, vpcNetworkMTU int, interval time.Duration, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -157,12 +156,7 @@ func run(regions, stateDir, listen, stsAliases, systemRoots, webhookImage, zoneD
 	if err != nil {
 		return err
 	}
-	if systemRoots == "" {
-		if systemRoots, err = findSystemRoots(); err != nil {
-			return err
-		}
-	}
-	trust, err := loadTrustBundle(os.Getenv("AWS_CA_BUNDLE"), systemRoots)
+	trust, err := loadTrustBundle(os.Getenv("AWS_CA_BUNDLE"))
 	if err != nil {
 		return err
 	}

@@ -106,7 +106,8 @@ client before it reads `AWS_ENDPOINT_URL` (`aws-sdk-go-v2/config`, `resolveCrede
 before `resolveBaseEndpoint`), and the client then reads only the STS-specific variable, so
 without it the token goes to `sts.<region>.amazonaws.com`. A component that builds its own HTTP
 client also ignores `AWS_CA_BUNDLE` (the EKS Pod Identity Agent does); `SSL_CERT_FILE` pointing at
-the emulator's CA covers both cases.
+the emulator's CA covers both cases. A pod the provisioner's webhook patches gets `SSL_CERT_DIR`
+instead, which adds the CA to the image's own roots.
 
 The harness runs the emulator with `EMULATOR_ELB_LISTENER_SOCKETS=off`. By default an
 Application Load Balancer gets a socket of its own and publishes its `host:port` as `DNSName`,
@@ -245,7 +246,7 @@ change here:
 | Add-on | What a pod gets |
 |---|---|
 | `amazon-eks-pod-identity-webhook` v0.6.19, pinned by digest, in `kube-system` on the control-plane node | IRSA, as on Amazon EKS: a pod whose service account carries `eks.amazonaws.com/role-arn` gets `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, a projected token for the audience `sts.amazonaws.com`, `AWS_REGION`, `AWS_DEFAULT_REGION` and `AWS_STS_REGIONAL_ENDPOINTS=regional`. |
-| The MutatingWebhookConfiguration `aws-emulator-endpoint`, served by the provisioner at `/mutate/{region}/{cluster}` | The pod reaches the emulator by name: its `/etc/hosts` maps `aws.emulator.internal` and `000000000000.aws.emulator.internal` to the address of the provisioner's own `AWS_ENDPOINT_URL` (`hostAliases`, added to the pod's own). Every container and init container gets `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` (`https://aws.emulator.internal:<port>`), `AWS_ENDPOINT_URL_S3` (that address, see below), `AWS_CA_BUNDLE` and `SSL_CERT_FILE` (the public roots plus the emulator's CA), and `NODE_EXTRA_CA_CERTS` (the emulator's CA), from a ConfigMap mounted read-only at `/etc/aws-emulator`. |
+| The MutatingWebhookConfiguration `aws-emulator-endpoint`, served by the provisioner at `/mutate/{region}/{cluster}` | The pod reaches the emulator by name: its `/etc/hosts` maps `aws.emulator.internal` and `000000000000.aws.emulator.internal` to the address of the provisioner's own `AWS_ENDPOINT_URL` (`hostAliases`, added to the pod's own). Every container and init container gets `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` (`https://aws.emulator.internal:<port>`), `AWS_ENDPOINT_URL_S3` (that address, see below), `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` (the emulator's CA), and `SSL_CERT_DIR` (the emulator's CA, then `/etc/ssl/certs` and `/etc/pki/tls/certs`), from a downward API volume mounted read-only at `/etc/aws-emulator`. |
 
 Pods use a name rather than the address because an SDK prefixes the endpoint's host with the
 account id for some services: a Go SDK v2 `cloudfrontkeyvaluestore` client dials
@@ -274,12 +275,15 @@ again, rather than started with no endpoint and sent to `*.amazonaws.com`. In `k
 only a pod with an IRSA role gets the endpoint (the AWS Load Balancer Controller, for
 instance), through a second webhook whose `failurePolicy` is `Ignore`, so the cluster's own
 components keep starting while the provisioner is down; it is called again after the pod
-identity webhook gives a pod its role. The ConfigMap is created in the pod's namespace while the pod is admitted
-(not on a dry run), and named after its content (`aws-emulator-ca-<hash>`, immutable), so a
-namespace created a moment earlier already has it, and a changed CA is a new ConfigMap that
-new pods mount. The public roots are the host's bundle (`--system-roots`, by default
-`SSL_CERT_FILE` or the distribution's file); a pod that trusts roots of its own besides those
-sets `SSL_CERT_FILE` itself.
+identity webhook gives a pod its role. The CA travels in the pod's own annotation
+`eks-provisioner.aws-emulator.internal/ca-pem`, and the downward API writes it as `ca.pem` and
+under the name OpenSSL looks it up by in a certificate directory (`<subject hash>.0`). The
+webhook creates nothing, so a namespace where an admission policy decides who may create objects
+starts the pod as Amazon EKS would. The CA is added to what the image trusts, never in place of
+it: `SSL_CERT_FILE` is not set, and Go and OpenSSL still read the image's own bundle file. A pod
+whose own annotations leave no room for the CA under the API server's 256 KiB limit is refused
+with the number of bytes to remove. The webhook turns on no feature gate and uses no API that
+Amazon EKS does not serve.
 
 Nodes pull from the emulator's ECR the way an Amazon EKS node pulls from ECR, with no
 `imagePullSecret` in the pod. The registry host is the host of `AWS_ENDPOINT_URL`
