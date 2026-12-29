@@ -13,11 +13,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, Semaphore};
+// fork: the clock tokio pauses in tests, so a test can measure silence without waiting it out.
+use tokio::time::Instant;
 
 use crate::TlsCertificateAuthority;
 use crate::listener_guard::{
@@ -30,6 +32,24 @@ use crate::listener_guard::{
 /// dropped, so a client that completes TCP but stalls the handshake cannot hold
 /// a connection permit open (slowloris).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// fork: what the core does with a native connection that stays silent.
+#[derive(Debug, Clone, Copy)]
+enum Silence {
+    /// The connection is dropped after this long with no byte read or written.
+    DropAfter(Duration),
+    /// The connection lasts until either end closes it, as a database or cache session
+    /// does on AWS. TCP keepalive on the socket finds a peer that went away without a FIN.
+    Session,
+}
+
+/// fork: a session socket's peer is probed after this long without traffic.
+const SESSION_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+/// fork: the time between two probes of a peer that does not answer.
+const SESSION_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// fork: the probes a peer may miss before the kernel ends the connection, so a peer
+/// that vanished frees its slot about two minutes after it last spoke.
+const SESSION_KEEPALIVE_RETRIES: u32 = 6;
 
 /// ALPN protocols an `http()` listener offers: HTTP/2 and HTTP/1.1.
 const HTTP_LISTENER_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -255,7 +275,7 @@ impl Listeners {
     ) -> Result<ResourceListener, SurfaceError> {
         let server_config = Arc::new(self.rustls_server_config()?);
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-        serve_native(handler, idle, Some(acceptor), None).await
+        serve_native(handler, Silence::DropAfter(idle), Some(acceptor), None).await
     }
 
     /// Open a native-protocol (TCP) listener that hands the RAW, unencrypted
@@ -269,7 +289,13 @@ impl Listeners {
         &self,
         handler: H,
     ) -> Result<ResourceListener, SurfaceError> {
-        serve_native(handler, Duration::from_secs(caps::IDLE_TIMEOUT_SECS), None, None).await
+        serve_native(
+            handler,
+            Silence::DropAfter(Duration::from_secs(caps::IDLE_TIMEOUT_SECS)),
+            None,
+            None,
+        )
+        .await
     }
 
     /// fork: [`Self::tcp_plaintext`] on `preferred_port` when it is free on the bind
@@ -286,11 +312,28 @@ impl Listeners {
     ) -> Result<ResourceListener, SurfaceError> {
         serve_native(
             handler,
-            Duration::from_secs(caps::IDLE_TIMEOUT_SECS),
+            Silence::DropAfter(Duration::from_secs(caps::IDLE_TIMEOUT_SECS)),
             None,
             Some(preferred_port),
         )
         .await
+    }
+
+    /// fork: [`Self::tcp_plaintext`] for a database or cache endpoint (an RDS instance, an
+    /// ElastiCache cluster), on `preferred_port` when it is given and free.
+    ///
+    /// A session on such an endpoint is silent between statements as a matter of course:
+    /// a `LISTEN` waits for a `NOTIFY`, a pooled connection waits for its next query. AWS
+    /// ends one only when the engine's own parameters say so (`idle_session_timeout`,
+    /// `wait_timeout`, the cache's `timeout`), which belong to the engine and not to the core. So
+    /// the core makes no idle cut here: the connection lasts until either end closes it,
+    /// the listener is dropped, or TCP keepalive finds that the peer is gone.
+    pub async fn tcp_plaintext_session<H: NativeHandler>(
+        &self,
+        handler: H,
+        preferred_port: Option<u16>,
+    ) -> Result<ResourceListener, SurfaceError> {
+        serve_native(handler, Silence::Session, None, preferred_port).await
     }
 }
 
@@ -342,7 +385,7 @@ impl TlsUpgrader {
 /// [`Listeners::tcp_plaintext`] (`tls = None`).
 async fn serve_native<H: NativeHandler>(
     handler: H,
-    idle: Duration,
+    silence: Silence,
     tls: Option<tokio_rustls::TlsAcceptor>,
     preferred_port: Option<u16>,
 ) -> Result<ResourceListener, SurfaceError> {
@@ -363,7 +406,7 @@ async fn serve_native<H: NativeHandler>(
         let sem = Arc::new(Semaphore::new(caps::MAX_CONNECTIONS));
         // A watch channel is the listener-wide cancel signal: sending (or
         // dropping the sender on Drop) severs every in-flight connection. Each
-        // connection also has its own idle timeout.
+        // connection also has its own idle timeout, unless it is a session.
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let loop_rx = cancel_rx.clone();
 
@@ -394,6 +437,12 @@ async fn serve_native<H: NativeHandler>(
                         continue;
                     }
                 };
+                if let Silence::Session = silence {
+                    if let Err(error) = keep_session_alive(&stream) {
+                        // The session is still served: only a vanished peer is found later.
+                        tracing::warn!(%peer, %error, "TCP keepalive could not be set on a session socket");
+                    }
+                }
                 let acceptor = acceptor.clone();
                 let handler = Arc::clone(&handler);
                 let conn_rx = cancel_rx.clone();
@@ -416,6 +465,13 @@ async fn serve_native<H: NativeHandler>(
                             },
                             // Plaintext handover: the handler reads byte 0.
                             None => Box::new(stream),
+                        };
+                        let idle = match silence {
+                            Silence::DropAfter(idle) => idle,
+                            Silence::Session => {
+                                CONNECTION_PEER.scope(peer, handler.serve(conn)).await;
+                                return;
+                            }
                         };
                         let last = Arc::new(Mutex::new(Instant::now()));
                         let guarded = ActivityStream { inner: conn, last: Arc::clone(&last) };
@@ -500,6 +556,16 @@ async fn cancelled(mut rx: watch::Receiver<bool>) {
             return; // sender dropped
         }
     }
+}
+
+/// fork: turn on TCP keepalive for a session socket ([`Silence::Session`]).
+fn keep_session_alive(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new().with_time(SESSION_KEEPALIVE_IDLE);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive
+        .with_interval(SESSION_KEEPALIVE_INTERVAL)
+        .with_retries(SESSION_KEEPALIVE_RETRIES);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
 /// Resolve once the connection has been idle (no read/write progress) for
@@ -883,6 +949,102 @@ mod host_allowed_tests {
         for addr in ["127.0.0.1:1", "[::]:2", "10.0.0.5:3"] {
             let addr = addr.parse().unwrap();
             assert_eq!(url_for(addr), format!("https://{}", authority_for(addr)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_listener_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// Longer than the silence after which a plain native listener drops a connection.
+    const SILENCE: Duration = Duration::from_secs(caps::IDLE_TIMEOUT_SECS + 1);
+
+    /// Writes back each chunk it reads, until the client closes.
+    struct Echo;
+
+    impl NativeHandler for Echo {
+        fn serve(&self, mut conn: ListenerConn) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                let mut chunk = [0u8; 64];
+                loop {
+                    match conn.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => {
+                            if conn.write_all(&chunk[..read]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    /// Whether the connection still carries a round trip.
+    async fn answers(client: &mut TcpStream) -> bool {
+        if client.write_all(b"ping").await.is_err() {
+            return false;
+        }
+        let mut answer = [0u8; 4];
+        client.read_exact(&mut answer).await.is_ok() && &answer == b"ping"
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_session_listener_keeps_a_silent_connection_open() {
+        let listener = Listeners::new()
+            .tcp_plaintext_session(Echo, None)
+            .await
+            .expect("the session listener opens");
+        let mut client = TcpStream::connect(listener.addr()).await.expect("the listener accepts");
+        assert!(answers(&mut client).await, "the session answers before the silence");
+
+        tokio::time::sleep(SILENCE).await;
+
+        assert!(
+            answers(&mut client).await,
+            "a session silent for {SILENCE:?} must still answer"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_plaintext_listener_still_drops_a_silent_connection() {
+        let listener = Listeners::new().tcp_plaintext(Echo).await.expect("the listener opens");
+        let mut client = TcpStream::connect(listener.addr()).await.expect("the listener accepts");
+        assert!(answers(&mut client).await, "the connection answers before the silence");
+
+        tokio::time::sleep(SILENCE).await;
+
+        assert!(
+            !answers(&mut client).await,
+            "a plain listener must drop a connection silent for {SILENCE:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_socket_probes_its_peer_after_a_minute_of_silence() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = server.local_addr().expect("the bound address");
+        let _client = TcpStream::connect(address).await.expect("connect");
+        let (accepted, _) = server.accept().await.expect("accept");
+
+        keep_session_alive(&accepted).expect("keepalive is set");
+
+        let socket = socket2::SockRef::from(&accepted);
+        assert!(socket.keepalive().expect("SO_KEEPALIVE reads back"), "SO_KEEPALIVE must be on");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(socket.tcp_keepalive_time().expect("the idle time reads back"), SESSION_KEEPALIVE_IDLE);
+            assert_eq!(
+                socket.tcp_keepalive_interval().expect("the interval reads back"),
+                SESSION_KEEPALIVE_INTERVAL
+            );
+            assert_eq!(
+                socket.tcp_keepalive_retries().expect("the probe count reads back"),
+                SESSION_KEEPALIVE_RETRIES
+            );
         }
     }
 }

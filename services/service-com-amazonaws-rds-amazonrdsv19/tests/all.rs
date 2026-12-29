@@ -63,6 +63,9 @@ mod db_cluster_snapshots;
 mod db_cluster_subject_operations;
 #[path = "all/db_clusters.rs"]
 mod db_clusters;
+// fork: a silent session on a DB instance endpoint stays open, as on RDS.
+#[path = "all/db_endpoint_silent_session.rs"]
+mod db_endpoint_silent_session;
 #[path = "all/db_engine_version_catalog.rs"]
 mod db_engine_version_catalog;
 #[path = "all/db_engine_version_engine_selection.rs"]

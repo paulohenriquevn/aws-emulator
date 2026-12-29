@@ -493,10 +493,11 @@ pub async fn open_endpoint<Eng: Send + Sync + 'static>(
         tls,
         guard,
     };
-    let listener = match u16::try_from(port) {
-        Ok(preferred) => listeners.tcp_plaintext_preferring(proxy, preferred).await,
-        Err(_) => listeners.tcp_plaintext(proxy).await,
-    }
+    // fork: a session listener, so a silent client stays connected as on ElastiCache, whose
+    // `timeout` parameter is 0 by default (#103).
+    let listener = listeners
+        .tcp_plaintext_session(proxy, u16::try_from(port).ok())
+        .await
         .map_err(|error| format!("the cache endpoint could not be opened: {error}"))?;
     Ok(RedisEndpoint {
         host: listener.host(),
