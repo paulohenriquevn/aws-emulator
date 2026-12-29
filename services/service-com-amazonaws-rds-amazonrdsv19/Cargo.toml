@@ -157,6 +157,9 @@ service-com-amazonaws-iam-awsidentitymanagementv20100508 = { workspace = true }
 emulator-core-build-support = { workspace = true }
 
 [dev-dependencies]
+# fork: `test-util` pauses the clock, so a test can hold a session silent for longer than
+# the core's idle cut without waiting for it (`tests/all/db_endpoint_silent_session.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 # fork: the PostgreSQL container suite (`tests/postgres_container.rs`) logs in with
 # SCRAM-SHA-256, as libpq does.
 hmac = "0.12"

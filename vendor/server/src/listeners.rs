@@ -13,11 +13,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, Semaphore};
+// fork: the clock tokio pauses in tests, so a test can measure silence without waiting it out.
+use tokio::time::Instant;
 
 use crate::TlsCertificateAuthority;
 use crate::listener_guard::{
