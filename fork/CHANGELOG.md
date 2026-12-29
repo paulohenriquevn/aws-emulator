@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Changed
 
 - `fork/eks-provisioner` hands every pod the emulator's CA through the pod's own annotation `eks-provisioner.aws-emulator.internal/ca-pem` and a downward API volume at `/etc/aws-emulator`, and adds it to what the image trusts: `AWS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` name the CA, and `SSL_CERT_DIR` lists the CA's directory before `/etc/ssl/certs` and `/etc/pki/tls/certs`. `SSL_CERT_FILE` is no longer set, so a pod trusts its image's roots as on Amazon EKS, and `ca-bundle.pem` is gone (#99)
@@ -212,7 +214,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.8...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.5...v0.5.6
