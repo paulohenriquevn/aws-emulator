@@ -4,7 +4,7 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
+	"strings"
 	"testing"
 
 	jsonpatch "gopkg.in/evanphx/json-patch.v4"
@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-var testInjection = endpointInjection{GatewayIP: "172.29.0.1", Port: "9597", ConfigMapName: "aws-emulator-ca-0123456789"}
+var testInjection = endpointInjection{GatewayIP: "172.29.0.1", Port: "9597", Trust: trustBundle{EmulatorCA: []byte("EMULATOR CA\n"), HashName: "3b291c1d.0"}}
 
 // patched is pod after the injection's JSON patch, or pod itself when the injection
 // leaves it alone.
@@ -86,8 +86,8 @@ func TestEveryContainerAndInitContainerGetsTheEmulatorsEndpointAndCA(t *testing.
 			"AWS_ENDPOINT_URL":     "https://aws.emulator.internal:9597",
 			"AWS_ENDPOINT_URL_STS": "https://aws.emulator.internal:9597",
 			"AWS_ENDPOINT_URL_S3":  "https://172.29.0.1:9597",
-			"AWS_CA_BUNDLE":        "/etc/aws-emulator/ca-bundle.pem",
-			"SSL_CERT_FILE":        "/etc/aws-emulator/ca-bundle.pem",
+			"AWS_CA_BUNDLE":        "/etc/aws-emulator/ca.pem",
+			"SSL_CERT_DIR":         "/etc/aws-emulator:/etc/ssl/certs:/etc/pki/tls/certs",
 			"NODE_EXTRA_CA_CERTS":  "/etc/aws-emulator/ca.pem",
 		} {
 			if got := env[name]; len(got) != 1 || got[0] != want {
@@ -116,8 +116,26 @@ func TestEveryContainerAndInitContainerGetsTheEmulatorsEndpointAndCA(t *testing.
 			volume = &pod.Spec.Volumes[index]
 		}
 	}
-	if volume == nil || volume.ConfigMap == nil || volume.ConfigMap.Name != "aws-emulator-ca-0123456789" {
-		t.Fatalf("the pod has no volume of the CA ConfigMap: %+v", pod.Spec.Volumes)
+	if volume == nil || volume.DownwardAPI == nil {
+		t.Fatalf("the pod has no downward API volume for the CA: %+v", pod.Spec.Volumes)
+	}
+	files := map[string]string{}
+	for _, item := range volume.DownwardAPI.Items {
+		if item.FieldRef == nil {
+			t.Fatalf("the CA volume item %s reads no field: %+v", item.Path, item)
+		}
+		files[item.Path] = item.FieldRef.FieldPath
+	}
+	for _, path := range []string{"ca.pem", "3b291c1d.0"} {
+		if files[path] != "metadata.annotations['eks-provisioner.aws-emulator.internal/ca-pem']" {
+			t.Errorf("the CA volume writes %s from %q, want the CA annotation", path, files[path])
+		}
+	}
+	if len(files) != 2 {
+		t.Errorf("the CA volume writes %v", files)
+	}
+	if got := pod.Annotations["eks-provisioner.aws-emulator.internal/ca-pem"]; got != "EMULATOR CA\n" {
+		t.Errorf("the emulator's CA annotation is %q", got)
 	}
 	if len(pod.Spec.Volumes) != 2 {
 		t.Errorf("the pod's own volume was lost: %+v", pod.Spec.Volumes)
@@ -168,7 +186,7 @@ func TestANameThePodAlreadyAliasesIsLeftToThePod(t *testing.T) {
 }
 
 func TestAnIPv6GatewayIsBracketedInTheS3Endpoint(t *testing.T) {
-	injection := endpointInjection{GatewayIP: "fd00::1", Port: "9597", ConfigMapName: "aws-emulator-ca-0123456789"}
+	injection := endpointInjection{GatewayIP: "fd00::1", Port: "9597", Trust: testInjection.Trust}
 
 	pod := appPod()
 	got := envOf(applyPatch(t, pod, injection.patch("default", &pod)).Spec.Containers[0])["AWS_ENDPOINT_URL_S3"]
@@ -271,12 +289,8 @@ func review(t *testing.T, namespace string, pod corev1.Pod, dryRun bool) admissi
 	}}
 }
 
-func TestTheAdmissionResponseCarriesTheJSONPatchAndEnsuresTheCAInTheNamespace(t *testing.T) {
-	var ensured []string
-	response := admit(review(t, "loopzero-system", appPod(), false), testInjection, func(namespace string) error {
-		ensured = append(ensured, namespace)
-		return nil
-	})
+func TestTheAdmissionResponseCarriesTheJSONPatch(t *testing.T) {
+	response := admit(review(t, "loopzero-system", appPod(), false), testInjection)
 
 	if !response.Allowed || response.UID != "7c2a" || response.PatchType == nil || *response.PatchType != admissionv1.PatchTypeJSONPatch {
 		t.Fatalf("got %+v", response)
@@ -289,38 +303,63 @@ func TestTheAdmissionResponseCarriesTheJSONPatchAndEnsuresTheCAInTheNamespace(t 
 	if envOf(pod.Spec.Containers[0])["AWS_ENDPOINT_URL"] == nil {
 		t.Fatalf("the response's patch does not set the endpoint: %s", response.Patch)
 	}
-	if len(ensured) != 1 || ensured[0] != "loopzero-system" {
-		t.Fatalf("the CA ConfigMap was ensured in %v", ensured)
-	}
 }
 
-func TestADryRunAdmissionCreatesNoConfigMap(t *testing.T) {
-	response := admit(review(t, "default", appPod(), true), testInjection, func(string) error {
-		t.Fatal("a dry run created the CA ConfigMap")
-		return nil
-	})
-
-	if !response.Allowed || response.Patch == nil {
-		t.Fatalf("got %+v", response)
-	}
-}
-
-func TestAPodWhoseCACannotBeProvidedIsRefused(t *testing.T) {
-	response := admit(review(t, "default", appPod(), false), testInjection, func(string) error { return errors.New("forbidden") })
-
-	if response.Allowed || response.Result == nil || response.Result.Message == "" {
-		t.Fatalf("got %+v", response)
-	}
-}
-
-func TestAPodLeftAloneIsAdmittedUnchangedWithoutTouchingTheNamespace(t *testing.T) {
-	response := admit(review(t, "kube-system", appPod(), false), testInjection, func(string) error {
-		t.Fatal("a kube-system pod ensured the CA ConfigMap")
-		return nil
-	})
+func TestAPodLeftAloneIsAdmittedUnchanged(t *testing.T) {
+	response := admit(review(t, "kube-system", appPod(), false), testInjection)
 
 	if !response.Allowed || response.Patch != nil {
 		t.Fatalf("got %+v", response)
+	}
+}
+
+func TestThePodsOwnAnnotationsAreKept(t *testing.T) {
+	pod := appPod()
+	pod.Annotations = map[string]string{"prometheus.io/scrape": "true"}
+
+	got := patched(t, "default", pod)
+
+	if got.Annotations["prometheus.io/scrape"] != "true" || got.Annotations["eks-provisioner.aws-emulator.internal/ca-pem"] == "" {
+		t.Fatalf("got annotations %v", got.Annotations)
+	}
+}
+
+// The image's own roots stay what its clients trust, as on Amazon EKS: the CA is added
+// through variables that add to them, and SSL_CERT_FILE, which replaces them, is not set.
+func TestThePodKeepsItsImagesOwnRoots(t *testing.T) {
+	pod := patched(t, "default", appPod())
+
+	if got := envOf(pod.Spec.Containers[0])["SSL_CERT_FILE"]; got != nil {
+		t.Fatalf("SSL_CERT_FILE is set to %v", got)
+	}
+}
+
+func TestAPodWhoseAnnotationsWouldPassTheLimitIsRefusedSayingWhy(t *testing.T) {
+	pod := appPod()
+	pod.Annotations = map[string]string{"big": strings.Repeat("x", 256*1024-8)}
+
+	response := admit(review(t, "default", pod, false), testInjection)
+
+	if response.Allowed || response.Result == nil || !strings.Contains(response.Result.Message, "annotations") || !strings.Contains(response.Result.Message, "262144") {
+		t.Fatalf("got %+v", response)
+	}
+}
+
+// Amazon EKS 1.34 turns on no beta feature gate, so the CA must reach a pod through APIs
+// every EKS cluster serves: a ClusterTrustBundle projection would let a pod start here and
+// fail there.
+func TestTheCAReachesThePodWithoutAClusterTrustBundle(t *testing.T) {
+	pod := patched(t, "default", appPod())
+
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Projected == nil {
+			continue
+		}
+		for _, source := range volume.Projected.Sources {
+			if source.ClusterTrustBundle != nil {
+				t.Fatalf("volume %s projects a ClusterTrustBundle", volume.Name)
+			}
+		}
 	}
 }
 

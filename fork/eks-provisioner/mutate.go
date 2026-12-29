@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,7 +20,21 @@ const (
 	caVolumeName = "aws-emulator-ca"
 	// caMountPath is where every container finds the emulator's CA.
 	caMountPath = "/etc/aws-emulator"
+	// caAnnotation carries the emulator's CA on the pod itself, for the downward API to
+	// write into caMountPath. Nothing namespaced is created for it, so a policy on what
+	// may be created in a namespace (an operator's own admission webhook) cannot keep
+	// the pod from starting, as nothing would on Amazon EKS.
+	caAnnotation = "eks-provisioner.aws-emulator.internal/ca-pem"
+	// annotationsLimit is the most bytes, keys and values together, that the API server
+	// accepts in an object's annotations (TotalAnnotationSizeLimitB in apimachinery).
+	annotationsLimit = 256 * 1024
 )
+
+// clientCertificateDirectories is SSL_CERT_DIR in every container: the emulator's CA
+// first, then the directories Go and OpenSSL read when SSL_CERT_DIR is not set (Go's
+// certDirectories on Linux, which cover OpenSSL's on Debian, Alpine and Red Hat). Both
+// still read the image's own bundle file, which SSL_CERT_FILE would replace.
+var clientCertificateDirectories = []string{caMountPath, "/etc/ssl/certs", "/etc/pki/tls/certs"}
 
 // excludedNamespaces are left as Amazon EKS leaves them: the cluster's own components
 // run there and keep starting while the provisioner, which serves this webhook, is down.
@@ -50,12 +63,12 @@ func hasIRSARole(pod *corev1.Pod) bool {
 var podsResource = metav1.GroupVersionResource{Version: "v1", Resource: "pods"}
 
 // endpointInjection is what makes a pod's AWS clients reach the emulator instead of
-// *.amazonaws.com: its endpoint, and its CA from the ConfigMap ensureTrustBundle creates.
+// *.amazonaws.com: its endpoint, and its CA.
 type endpointInjection struct {
 	// GatewayIP is the address pods reach the emulator at, and Port its port there.
-	GatewayIP     string
-	Port          string
-	ConfigMapName string
+	GatewayIP string
+	Port      string
+	Trust     trustBundle
 }
 
 // patchOperation is one RFC 6902 JSON patch operation.
@@ -67,10 +80,12 @@ type patchOperation struct {
 
 // environment is what every container gets, unless it sets the variable itself.
 // AWS_ENDPOINT_URL_STS is there because the AWS SDK for Go v2 builds the STS client of
-// its default credential chain before it reads AWS_ENDPOINT_URL. SSL_CERT_FILE serves
-// clients that ignore AWS_CA_BUNDLE (Go's and OpenSSL's own HTTP clients), and points at
-// a bundle that keeps the public roots, so a pod still reaches GHCR or any other public
-// endpoint. NODE_EXTRA_CA_CERTS adds the CA for Node.js, which reads neither.
+// its default credential chain before it reads AWS_ENDPOINT_URL. AWS_CA_BUNDLE holds
+// the emulator's CA alone, since every call an AWS SDK makes goes to the emulator.
+// Clients that ignore it get the CA added to what their image trusts: Go and OpenSSL
+// through SSL_CERT_DIR, Node.js through NODE_EXTRA_CA_CERTS. SSL_CERT_FILE is left
+// alone, because it would replace the image's roots, which on Amazon EKS are all a pod
+// trusts.
 //
 // The endpoint names the emulator by emulatorHostname, except for S3: an SDK addresses a
 // bucket under the endpoint's host (`<bucket>.aws.emulator.internal`) unless that host is
@@ -78,7 +93,7 @@ type patchOperation struct {
 // where SDKs address buckets by path. A pod on the node's network reads the node's
 // /etc/hosts, which hostAliases do not reach, so it gets the address throughout.
 func (injection endpointInjection) environment(pod *corev1.Pod) []corev1.EnvVar {
-	bundle := caMountPath + "/" + combinedBundleKey
+	emulatorCA := caMountPath + "/" + emulatorCAKey
 	byAddress := "https://" + net.JoinHostPort(injection.GatewayIP, injection.Port)
 	byName := "https://" + net.JoinHostPort(emulatorHostname, injection.Port)
 	if pod.Spec.HostNetwork {
@@ -88,14 +103,15 @@ func (injection endpointInjection) environment(pod *corev1.Pod) []corev1.EnvVar 
 		{Name: "AWS_ENDPOINT_URL", Value: byName},
 		{Name: "AWS_ENDPOINT_URL_STS", Value: byName},
 		{Name: "AWS_ENDPOINT_URL_S3", Value: byAddress},
-		{Name: "AWS_CA_BUNDLE", Value: bundle},
-		{Name: "SSL_CERT_FILE", Value: bundle},
-		{Name: "NODE_EXTRA_CA_CERTS", Value: caMountPath + "/" + emulatorCAKey},
+		{Name: "AWS_CA_BUNDLE", Value: emulatorCA},
+		{Name: "SSL_CERT_DIR", Value: strings.Join(clientCertificateDirectories, ":")},
+		{Name: "NODE_EXTRA_CA_CERTS", Value: emulatorCA},
 	}
 }
 
 // patch is the JSON patch that gives every container and init container of pod the
-// emulator's endpoint and CA, and the pod the /etc/hosts entry its name needs, or nil when the pod is left alone: it runs in an excluded
+// emulator's endpoint and CA, and the pod the CA's annotation and the /etc/hosts entry
+// its name needs, or nil when the pod is left alone: it runs in an excluded
 // namespace with no IRSA role, already names an endpoint of its own, or was patched already.
 func (injection endpointInjection) patch(namespace string, pod *corev1.Pod) []patchOperation {
 	if excludedNamespaces[namespace] && !hasIRSARole(pod) {
@@ -113,10 +129,20 @@ func (injection endpointInjection) patch(namespace string, pod *corev1.Pod) []pa
 			}
 		}
 	}
-	volume := corev1.Volume{Name: caVolumeName, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-		LocalObjectReference: corev1.LocalObjectReference{Name: injection.ConfigMapName},
+	var operations []patchOperation
+	if len(pod.Annotations) == 0 {
+		operations = append(operations, patchOperation{Op: "add", Path: "/metadata/annotations", Value: map[string]string{caAnnotation: string(injection.Trust.EmulatorCA)}})
+	} else {
+		operations = append(operations, patchOperation{Op: "add", Path: "/metadata/annotations/" + escapePointer(caAnnotation), Value: string(injection.Trust.EmulatorCA)})
+	}
+	fromAnnotation := &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['" + caAnnotation + "']"}
+	volume := corev1.Volume{Name: caVolumeName, VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+		Items: []corev1.DownwardAPIVolumeFile{
+			{Path: emulatorCAKey, FieldRef: fromAnnotation},
+			{Path: injection.Trust.HashName, FieldRef: fromAnnotation},
+		},
 	}}}
-	operations := appendTo(nil, "/spec/volumes", len(pod.Spec.Volumes) == 0, volume)
+	operations = appendTo(operations, "/spec/volumes", len(pod.Spec.Volumes) == 0, volume)
 	if alias, ok := injection.hostAlias(pod); ok && !pod.Spec.HostNetwork {
 		operations = appendTo(operations, "/spec/hostAliases", len(pod.Spec.HostAliases) == 0, alias)
 	}
@@ -159,6 +185,23 @@ func (injection endpointInjection) hostAlias(pod *corev1.Pod) (corev1.HostAlias,
 	return alias, len(alias.Hostnames) > 0
 }
 
+// annotationBytes is what the API server counts against annotationsLimit for pod once
+// the CA's annotation is added.
+func (injection endpointInjection) annotationBytes(pod *corev1.Pod) int {
+	total := len(caAnnotation) + len(injection.Trust.EmulatorCA)
+	for key, value := range pod.Annotations {
+		if key != caAnnotation {
+			total += len(key) + len(value)
+		}
+	}
+	return total
+}
+
+// escapePointer escapes a key for a JSON pointer (RFC 6901).
+func escapePointer(key string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(key, "~", "~0"), "/", "~1")
+}
+
 // appendTo adds values to the array at path, creating it when the object has none.
 func appendTo(operations []patchOperation, path string, absent bool, values ...any) []patchOperation {
 	if len(values) == 0 {
@@ -182,10 +225,10 @@ func setsVariable(container corev1.Container, name string) bool {
 	return false
 }
 
-// admit answers one AdmissionReview for a pod. A pod that gets the injection has the CA
-// ConfigMap ensured in its namespace first (not on a dry run, which must have no side
-// effect), and is refused when that fails, since it would never start without it.
-func admit(review admissionv1.AdmissionReview, injection endpointInjection, ensureCA func(namespace string) error) *admissionv1.AdmissionResponse {
+// admit answers one AdmissionReview for a pod. A pod whose annotations the CA would push
+// past the API server's limit is refused here, naming the limit, rather than by the API
+// server with a message about annotations the pod's author never wrote.
+func admit(review admissionv1.AdmissionReview, injection endpointInjection) *admissionv1.AdmissionResponse {
 	request := review.Request
 	response := &admissionv1.AdmissionResponse{UID: request.UID, Allowed: true}
 	if request.Resource != podsResource || request.Operation != admissionv1.Create {
@@ -199,10 +242,8 @@ func admit(review admissionv1.AdmissionReview, injection endpointInjection, ensu
 	if operations == nil {
 		return response
 	}
-	if request.DryRun == nil || !*request.DryRun {
-		if err := ensureCA(request.Namespace); err != nil {
-			return refuse(response, fmt.Sprintf("the emulator's CA could not be provided in namespace %s: %v", request.Namespace, err))
-		}
+	if size := injection.annotationBytes(&pod); size > annotationsLimit {
+		return refuse(response, fmt.Sprintf("the emulator's CA travels in the pod's annotation %s, and with it the pod's annotations would hold %d bytes, over the API server's limit of %d; shrink the pod's own annotations by %d bytes", caAnnotation, size, annotationsLimit, size-annotationsLimit))
 	}
 	patch, err := json.Marshal(operations)
 	if err != nil {
@@ -232,10 +273,8 @@ func (p *provisioner) servePodMutations(writer http.ResponseWriter, request *htt
 		http.Error(writer, fmt.Sprintf("the body is not an AdmissionReview with a request: %v", err), http.StatusBadRequest)
 		return
 	}
-	injection := endpointInjection{GatewayIP: p.gatewayIP, Port: p.gatewayPort, ConfigMapName: p.trust.configMapName()}
-	review.Response = admit(review, injection, func(namespace string) error {
-		return p.ensureTrustBundle(request.Context(), region, cluster, namespace)
-	})
+	injection := endpointInjection{GatewayIP: p.gatewayIP, Port: p.gatewayPort, Trust: p.trust}
+	review.Response = admit(review, injection)
 	if !review.Response.Allowed {
 		p.log.Error("pod refused", "cluster", cluster, "region", region, "namespace", review.Request.Namespace, "reason", review.Response.Result.Message)
 	}
@@ -244,12 +283,4 @@ func (p *provisioner) servePodMutations(writer http.ResponseWriter, request *htt
 	if err := json.NewEncoder(writer).Encode(review); err != nil {
 		p.log.Error("answering an AdmissionReview", "error", err)
 	}
-}
-
-func (p *provisioner) ensureTrustBundle(ctx context.Context, region, cluster, namespace string) error {
-	clientset, err := p.clientset(region, cluster)
-	if err != nil {
-		return err
-	}
-	return ensureTrustBundle(ctx, clientset, p.trust, namespace)
 }

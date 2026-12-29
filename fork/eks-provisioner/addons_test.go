@@ -73,8 +73,9 @@ func TestTheEndpointWebhookIsTheProvisionersAndRefusesPodsWhenItIsDown(t *testin
 	if webhook.FailurePolicy == nil || *webhook.FailurePolicy != admissionregistrationv1.Fail {
 		t.Errorf("failurePolicy is %v, want Fail", webhook.FailurePolicy)
 	}
-	if webhook.SideEffects == nil || *webhook.SideEffects != admissionregistrationv1.SideEffectClassNoneOnDryRun {
-		t.Errorf("sideEffects is %v, want NoneOnDryRun", webhook.SideEffects)
+	// The webhook only patches the pod: it creates nothing, so it has no side effect.
+	if webhook.SideEffects == nil || *webhook.SideEffects != admissionregistrationv1.SideEffectClassNone {
+		t.Errorf("sideEffects is %v, want None", webhook.SideEffects)
 	}
 }
 
@@ -126,60 +127,50 @@ func writeFile(t *testing.T, path, content string) string {
 	return path
 }
 
-const testPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+func TestTheTrustBundleIsTheEmulatorsCAAlone(t *testing.T) {
+	pem, err := os.ReadFile("testdata/subject-hash-plain.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writeFile(t, filepath.Join(t.TempDir(), "ca.pem"), string(pem))
 
-func TestTheCombinedBundleKeepsTheSystemRootsAndAddsTheEmulatorsCA(t *testing.T) {
-	dir := t.TempDir()
-	emulatorCA := writeFile(t, filepath.Join(dir, "ca.pem"), strings.ReplaceAll(testPEM, "MIIB", "EMULATORCA00"))
-	roots := writeFile(t, filepath.Join(dir, "roots.pem"), strings.ReplaceAll(testPEM, "MIIB", "PUBLICROOT00"))
-
-	bundle, err := loadTrustBundle(emulatorCA, roots)
+	bundle, err := loadTrustBundle(path)
 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(bundle.Combined), "PUBLICROOT") || !strings.Contains(string(bundle.Combined), "EMULATOR") {
-		t.Fatalf("the combined bundle is %q", bundle.Combined)
-	}
-	if strings.Contains(string(bundle.EmulatorCA), "PUBLICROOT") {
-		t.Fatalf("the emulator's CA file holds the system roots")
+	if string(bundle.EmulatorCA) != string(pem) {
+		t.Fatalf("the bundle holds %q", bundle.EmulatorCA)
 	}
 }
 
-func TestATrustBundleWithoutSystemRootsIsRefused(t *testing.T) {
-	dir := t.TempDir()
-	emulatorCA := writeFile(t, filepath.Join(dir, "ca.pem"), testPEM)
+func TestAnEmulatorCAWithoutACertificateIsRefused(t *testing.T) {
+	path := writeFile(t, filepath.Join(t.TempDir(), "ca.pem"), "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n")
 
-	if _, err := loadTrustBundle(emulatorCA, filepath.Join(dir, "missing.pem")); err == nil {
-		t.Fatal("a missing system root bundle was accepted")
+	if _, err := loadTrustBundle(path); err == nil {
+		t.Fatal("a CA file with no certificate was accepted")
 	}
 }
 
-func TestTheCAConfigMapIsNamedAfterItsContent(t *testing.T) {
-	first := trustBundle{EmulatorCA: []byte("a"), Combined: []byte("roots a")}
-	second := trustBundle{EmulatorCA: []byte("b"), Combined: []byte("roots b")}
-
-	if first.configMapName() == second.configMapName() || !strings.HasPrefix(first.configMapName(), "aws-emulator-ca-") {
-		t.Fatalf("got %q and %q", first.configMapName(), second.configMapName())
-	}
-}
-
-func TestEnsuringTheCAConfigMapTwiceKeepsOneImmutableCopy(t *testing.T) {
-	clientset := fake.NewSimpleClientset()
-	bundle := trustBundle{EmulatorCA: []byte("ca"), Combined: []byte("roots ca")}
-
-	for range 2 {
-		if err := ensureTrustBundle(context.Background(), clientset, bundle, "loopzero-system"); err != nil {
+// The expected names are what `openssl x509 -noout -subject_hash` prints for each
+// certificate in testdata: OpenSSL finds a CA in SSL_CERT_DIR only under that name.
+func TestTheCAIsNamedTheWayOpenSSLLooksItUpInACertificateDirectory(t *testing.T) {
+	for file, want := range map[string]string{
+		"subject-hash-plain.pem":       "3b291c1d.0",
+		"subject-hash-folded.pem":      "bb63189e.0",
+		"subject-hash-multivalued.pem": "184747e0.0",
+	} {
+		content, err := os.ReadFile(filepath.Join("testdata", file))
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-
-	created, err := clientset.CoreV1().ConfigMaps("loopzero-system").Get(context.Background(), bundle.configMapName(), metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.Immutable == nil || !*created.Immutable || created.Data["ca.pem"] != "ca" || created.Data["ca-bundle.pem"] != "roots ca" {
-		t.Fatalf("got %+v", created)
+		got, err := openSSLHashName(content)
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if got != want {
+			t.Errorf("%s: got %s, want %s", file, got, want)
+		}
 	}
 }
 

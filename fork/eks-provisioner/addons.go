@@ -135,11 +135,11 @@ func podIdentityWebhookConfiguration(caPEM []byte) *admissionregistrationv1.Muta
 // its controller creates it again; kube-system is excluded so the cluster's own
 // components keep starting meanwhile. A second webhook takes kube-system with
 // failurePolicy Ignore, for its pods with an IRSA role, and is called again after the pod
-// identity webhook gives a pod its role (reinvocationPolicy IfNeeded). The webhook creates
-// the CA ConfigMap a pod mounts, which it does not do on a dry run (NoneOnDryRun).
+// identity webhook gives a pod its role (reinvocationPolicy IfNeeded). The webhook only
+// patches the pod and creates nothing, so it has no side effect.
 func endpointWebhookConfiguration(url string, caPEM []byte) *admissionregistrationv1.MutatingWebhookConfiguration {
 	fail := admissionregistrationv1.Fail
-	sideEffects := admissionregistrationv1.SideEffectClassNoneOnDryRun
+	sideEffects := admissionregistrationv1.SideEffectClassNone
 	timeout := int32(10)
 	excluded := make([]string, 0, len(excludedNamespaces))
 	for namespace := range excludedNamespaces {
