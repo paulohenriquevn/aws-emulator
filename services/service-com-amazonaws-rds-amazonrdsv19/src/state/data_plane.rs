@@ -6,7 +6,7 @@
 //! and then speaks the engine's own protocol on — there is no API operation for running
 //! SQL against a DB instance. So for every engine whose wire this emulator speaks
 //! ([`engine_wire`]) `CreateDBInstance` opens a listener through the CORE
-//! (`engine.listeners().tcp_plaintext(..)`, which owns the socket, the bind interface,
+//! (`engine.listeners().tcp_plaintext_session(..)`, which owns the socket, the bind interface,
 //! the port and the TLS material) and the control plane publishes THAT listener's host
 //! and port, because an address nothing listens on is not an endpoint. An engine whose
 //! wire this emulator does not speak keeps the DNS-form endpoint it has always reported
@@ -588,25 +588,16 @@ pub async fn open_engine_endpoint<Eng: Send + Sync + 'static>(
     // Borrowed, so the `async move` block below copies a reference and `open` can run twice.
     let listeners = &listeners;
     let open = |context: wire_session::SessionContext, port: Option<u16>| async move {
-        match (wire, port) {
-            (EngineWire::Postgres, Some(port)) => {
+        // fork: a session listener, so a silent session stays open as on RDS (#103).
+        match wire {
+            EngineWire::Postgres => {
                 listeners
-                    .tcp_plaintext_preferring(pg_wire::PostgresWire::new(context), port)
+                    .tcp_plaintext_session(pg_wire::PostgresWire::new(context), port)
                     .await
             }
-            (EngineWire::Postgres, None) => {
+            EngineWire::MySql => {
                 listeners
-                    .tcp_plaintext(pg_wire::PostgresWire::new(context))
-                    .await
-            }
-            (EngineWire::MySql, Some(port)) => {
-                listeners
-                    .tcp_plaintext_preferring(mysql_wire::MySqlWire::new(context), port)
-                    .await
-            }
-            (EngineWire::MySql, None) => {
-                listeners
-                    .tcp_plaintext(mysql_wire::MySqlWire::new(context))
+                    .tcp_plaintext_session(mysql_wire::MySqlWire::new(context), port)
                     .await
             }
         }
@@ -674,11 +665,11 @@ pub async fn open_postgres_container_endpoint<Eng: Send + Sync + 'static>(
         context,
         firewall: ::service_com_amazonaws_ec2_amazonec2::state::service_state(engine),
     };
-    let listener = match preferred_port {
-        Some(port) => listeners.tcp_plaintext_preferring(proxy, port).await,
-        None => listeners.tcp_plaintext(proxy).await,
-    }
-    .map_err(|error| format!("the engine endpoint could not be opened: {error}"))?;
+    // fork: a session listener, so a silent session stays open as on RDS (#103).
+    let listener = listeners
+        .tcp_plaintext_session(proxy, preferred_port)
+        .await
+        .map_err(|error| format!("the engine endpoint could not be opened: {error}"))?;
     Ok(DbEngineEndpoint {
         endpoint: ServedEndpoint {
             host: listener.host(),

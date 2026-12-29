@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+
+- A session on an RDS DB instance endpoint or an ElastiCache endpoint stays open while it is silent, as on AWS, where only the engine's own parameters end an idle session and their defaults never do. The core dropped a connection after 300 seconds without traffic, so a PostgreSQL `LISTEN` or a reader that waited between two queries lost its connection with `unexpected EOF` or `broken pipe`. These endpoints now make no idle cut, and TCP keepalive finds a client that went away (#103)
+
 ## [0.6.0] - 2026-12-29
 
 ### Changed
