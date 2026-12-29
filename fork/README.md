@@ -508,8 +508,9 @@ label `aws-emulator.service=elasticache`.
 
 One container serves a whole group, so the reader endpoint reads from the primary and there is
 no replication or failover between nodes. Cluster mode enabled groups, serverless caches and
-Memcached keep the metadata-only behavior. The emulator closes a connection idle for 300
-seconds, which a client's connection pool has to reconnect from.
+Memcached keep the metadata-only behavior. A silent connection stays open, as with the
+`timeout` parameter's default of 0 on ElastiCache, and TCP keepalive closes one whose client
+went away.
 
 ## Security groups on database endpoints
 

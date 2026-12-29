@@ -22,6 +22,9 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 tokio-rustls = "0.26"
+# fork: TCP keepalive on a database or cache session socket (`Listeners::tcp_plaintext_session`);
+# `all` holds the probe count and the getters its test reads back.
+socket2 = { version = "0.6", features = ["all"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 # fork: `sigv4a` derives the key pair a SigV4A signature is verified with.
