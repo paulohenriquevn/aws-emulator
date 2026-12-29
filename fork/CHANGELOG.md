@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
 ### Fixed
 
 - A session on an RDS DB instance endpoint or an ElastiCache endpoint stays open while it is silent, as on AWS, where only the engine's own parameters end an idle session and their defaults never do. The core dropped a connection after 300 seconds without traffic, so a PostgreSQL `LISTEN` or a reader that waited between two queries lost its connection with `unexpected EOF` or `broken pipe`. These endpoints now make no idle cut, and TCP keepalive finds a client that went away (#103)
@@ -218,7 +220,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...v0.5.8
 [0.5.7]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.6...v0.5.7
