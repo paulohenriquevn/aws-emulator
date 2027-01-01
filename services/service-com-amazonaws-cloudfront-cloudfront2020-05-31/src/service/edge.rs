@@ -841,7 +841,7 @@ struct FunctionStep {
 }
 
 /// One answer an ORIGIN produced, as the edge holds it and serves it: the status, the bytes,
-/// and the two things the origin said about those bytes.
+/// the two things the origin said about those bytes, and the rest of the origin's headers.
 ///
 /// What the edge serves FROM it — the content coding one viewer negotiated — is computed per
 /// request rather than held ([`served_origin_answer`]), so one viewer's negotiation is never
@@ -855,6 +855,44 @@ struct OriginAnswer {
     /// `Content-Encoding` as the origin stated it — the coding its own bytes are under — or
     /// `None` for bytes the origin did not encode.
     content_encoding: Option<String>,
+    /// fork: every other header the origin answered with that reaches the viewer, in the
+    /// origin's order ([`origin_response_headers`]).
+    headers: Vec<(String, String)>,
+}
+
+/// fork: the origin response headers the edge does not pass on to the viewer as the origin
+/// sent them. CloudFront passes an origin's response headers on and removes or replaces only
+/// the ones it documents ("HTTP response headers that CloudFront removes or replaces",
+/// CloudFront Developer Guide): the hop-by-hop headers, which describe the origin's
+/// connection and not the answer (RFC 9110, section 7.6.1), and its own `X-Cache` and
+/// `X-Amz-Cf-Id`, which describe the edge's handling of the request ([`stamp`]).
+/// `Content-Length` is the framing of the bytes the edge serves, which compression may
+/// change, and `Content-Type` and `Content-Encoding` are held apart, in [`OriginAnswer`].
+const RESPONSE_HEADERS_NOT_PASSED_ON: [&str; 14] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "content-type",
+    "content-encoding",
+    X_CACHE,
+    X_AMZ_CF_ID,
+];
+
+/// fork: the headers of an origin's answer that the edge passes on to the viewer: all of
+/// them but [`RESPONSE_HEADERS_NOT_PASSED_ON`], each value as the origin sent it.
+fn origin_response_headers(headers: &::aws_smithy_runtime_api::http::Headers) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+        .filter(|(name, _)| !RESPONSE_HEADERS_NOT_PASSED_ON.contains(&name.as_str()))
+        .collect()
 }
 
 /// One origin fetch the edge is to make, and what to do with what comes back.
@@ -1436,6 +1474,7 @@ fn plan_origin(
                     body: entry.body.clone(),
                     content_type: entry.content_type.clone(),
                     content_encoding: entry.content_encoding.clone(),
+                    headers: entry.headers.clone(),
                 },
                 encode,
             };
@@ -1984,6 +2023,7 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
         .headers()
         .get(CONTENT_ENCODING)
         .map(ToString::to_string);
+    let headers = origin_response_headers(response.headers());
     let body = response.into_body();
     // fork: an origin that relays its body (an emulated load balancer) answered with the
     // status and headers alone; the body goes to the viewer's listener as it arrives. An
@@ -2000,6 +2040,7 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
             body: Vec::new(),
             content_type,
             content_encoding,
+            headers,
         };
         return Fetched {
             // No coding: an answer the edge compresses is never relayed.
@@ -2021,6 +2062,7 @@ async fn fetch_origin<Eng: Send + Sync + 'static>(
         body,
         content_type,
         content_encoding,
+        headers,
     };
     if let Some(directive) = fetch.cache {
         if is_cacheable_status(status) && answer.body.len() <= MAX_CACHED_BODY_BYTES {
@@ -2236,6 +2278,7 @@ fn cache<Eng: Send + Sync + 'static>(
             body: answer.body.clone(),
             content_type: answer.content_type.clone(),
             content_encoding: answer.content_encoding.clone(),
+            headers: answer.headers.clone(),
             path: viewer_path.to_string(),
             stored_at: now,
             expires_at,
@@ -2261,6 +2304,7 @@ fn served_origin_answer(
     let content_type = answer.content_type.as_deref();
     let mut body = answer.body.clone();
     let mut encoding = answer.content_encoding.clone();
+    let mut compressed_here = false;
     if encoding.is_none() {
         let compressible = compression::compressible(content_type)
             && body.len() <= compression::MAX_COMPRESSED_BYTES;
@@ -2268,10 +2312,30 @@ fn served_origin_answer(
             if let Some(compressed) = coding.compress(&body) {
                 body = compressed;
                 encoding = Some(coding.token().to_string());
+                compressed_here = true;
             }
         }
     }
     let mut response = served(answer.status, body, x_cache, cf_id);
+    // fork: the origin's other headers reach the viewer as the origin sent them; none of them
+    // is one the edge writes itself ([`RESPONSE_HEADERS_NOT_PASSED_ON`]). The bytes the edge
+    // compressed are not the bytes a strong `ETag` names, so CloudFront weakens it ("Serving
+    // compressed files", CloudFront Developer Guide).
+    for (name, value) in &answer.headers {
+        let value = if compressed_here && name == "etag" && !value.starts_with("W/") {
+            format!("W/{value}")
+        } else {
+            value.clone()
+        };
+        if let Err(error) = response.headers_mut().try_append(name.clone(), value) {
+            ::tracing::warn!(
+                header = %name,
+                %error,
+                "the origin's response header is not one the viewer response can carry, so it \
+                 is not passed on"
+            );
+        }
+    }
     if let Some(content_type) = content_type {
         let _ = response
             .headers_mut()
@@ -2395,6 +2459,55 @@ mod tests {
 
     use super::*;
     use crate::ops::types::CustomOriginConfig;
+
+    #[test]
+    fn the_viewer_gets_the_origins_headers_but_the_ones_the_edge_writes_itself() {
+        let origin = ::http::Response::builder()
+            .status(503)
+            .header("Retry-After", "60")
+            .header("X-Loopscale-State", "paused")
+            .header("set-cookie", "a=1")
+            .header("set-cookie", "b=2")
+            .header("connection", "close")
+            .header("transfer-encoding", "chunked")
+            .header("content-length", "60")
+            .header("content-type", "text/plain")
+            .header("x-cache", "from the origin")
+            .header("x-amz-cf-id", "the origin's")
+            .body(SdkBody::empty())
+            .expect("a response");
+        let origin = RtResponse::try_from(origin).expect("a runtime response");
+        assert_eq!(
+            super::origin_response_headers(origin.headers()),
+            vec![
+                ("retry-after".to_string(), "60".to_string()),
+                ("x-loopscale-state".to_string(), "paused".to_string()),
+                ("set-cookie".to_string(), "a=1".to_string()),
+                ("set-cookie".to_string(), "b=2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_strong_etag_is_weakened_only_on_bytes_the_edge_compressed() {
+        let answer = |headers: Vec<(String, String)>| OriginAnswer {
+            status: 200,
+            body: "compress me ".repeat(200).into_bytes(),
+            content_type: Some("text/plain".to_string()),
+            content_encoding: None,
+            headers,
+        };
+        let etag = |response: &RtResponse| response.headers().get("etag").map(ToString::to_string);
+        let strong = vec![("etag".to_string(), "\"v7\"".to_string())];
+        let compressed = served_origin_answer(&answer(strong.clone()), Some(Encoding::Gzip), CACHE_MISS, "id");
+        assert_eq!(compressed.headers().get(CONTENT_ENCODING), Some("gzip"));
+        assert_eq!(etag(&compressed).as_deref(), Some("W/\"v7\""));
+        let as_sent = served_origin_answer(&answer(strong), None, CACHE_MISS, "id");
+        assert_eq!(etag(&as_sent).as_deref(), Some("\"v7\""));
+        let weak = vec![("etag".to_string(), "W/\"v7\"".to_string())];
+        let compressed = served_origin_answer(&answer(weak), Some(Encoding::Gzip), CACHE_MISS, "id");
+        assert_eq!(etag(&compressed).as_deref(), Some("W/\"v7\""));
+    }
 
     #[test]
     fn a_uri_is_split_into_its_path_and_its_query() {

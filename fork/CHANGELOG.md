@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+
+- A CloudFront distribution serves the viewer the headers its origin answered with, whatever the status, as on AWS. The edge built its answer from the origin's status, body, `Content-Type` and `Content-Encoding` alone, so a paused app's 503 reached the viewer without `Retry-After`, and `Cache-Control` and an app's own headers were lost on every answer. The edge now drops only the hop-by-hop headers and `Content-Length`, replaces `X-Cache` and `X-Amz-Cf-Id` with its own, keeps the headers in the cache entry so a cached answer carries them too, and weakens a strong `ETag` on bytes it compressed itself (#112)
+
 ## [0.6.2] - 2026-12-29
 
 ### Fixed

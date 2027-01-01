@@ -101,6 +101,9 @@ pub struct CachedEdgeResponse {
     /// `Content-Encoding` as the origin stated it — the coding its own bytes are under — or
     /// `None` for bytes the origin did not encode.
     pub content_encoding: Option<String>,
+    /// fork: the origin's other response headers, which a viewer served from this entry gets
+    /// as the viewer the origin answered did.
+    pub headers: Vec<(String, String)>,
     /// The path the viewer request carried, so an invalidation can be matched against
     /// this entry when a batch is created.
     pub path: String,
