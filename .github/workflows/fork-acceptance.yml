@@ -211,6 +211,9 @@ jobs:
       - name: A CloudFront distribution relays a streamed origin answer as it arrives
         run: cargo test -p aws-emulator-fork-router --test cloudfront_streaming_response
 
+      - name: A CloudFront distribution serves its origin's response headers, 5xx included
+        run: cargo test -p aws-emulator-fork-router --test cloudfront_origin_response_headers
+
       - name: An Application Load Balancer passes a WebSocket on to its target
         run: cargo test -p aws-emulator-fork-router --test alb_websocket
 

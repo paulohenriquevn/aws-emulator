@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+## [0.6.3] - 2027-01-01
+
+### Fixed
+
+- A CloudFront distribution serves the viewer the headers its origin answered with, whatever the status, as on AWS. The edge built its answer from the origin's status, body, `Content-Type` and `Content-Encoding` alone, so a paused app's 503 reached the viewer without `Retry-After`, and `Cache-Control` and an app's own headers were lost on every answer. The edge now drops only the hop-by-hop headers and `Content-Length`, replaces `X-Cache` and `X-Amz-Cf-Id` with its own, keeps the headers in the cache entry so a cached answer carries them too, and weakens a strong `ETag` on bytes it compressed itself (#112)
+
 ## [0.6.2] - 2026-12-29
 
 ### Fixed
@@ -224,7 +230,8 @@ The v0.6.1 tag run failed on a race in a CI test before it published anything (#
 - An RDS instance or cluster created with a `Port` listens on it, on another loopback address when 127.0.0.1 already serves that port, so `Endpoint.Port` matches the configuration and Terraform plans no change (#1)
 - The emulator's TLS certificate covers `000000000000.localhost`, so clients that prefix the host with the account id still verify it (#1)
 
-[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.6.0...v0.6.2
 [0.6.0]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.8...v0.6.0
 [0.5.8]: https://github.com/paulohenriquevn/aws-emulator/compare/v0.5.7...v0.5.8
